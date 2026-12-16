@@ -16,7 +16,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Great+Vibes&family=Cinzel:wght@400;700&family=Montserrat:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <link rel="stylesheet" href="styles.css?v=25">
+    <link rel="stylesheet" href="styles.css?v=26">
 </head>
 <body class="login-active">
 
@@ -360,16 +360,12 @@
                 window.LaFuentePOS.state.view = target;
                 if (target === "pos") {
                     if (window.LaFuentePOS.renderCatTabs) window.LaFuentePOS.renderCatTabs();
-                    if (window.LaFuentePOS.renderPOS && window.LaFuentePOS.filtered) {
-                        window.LaFuentePOS.renderPOS(window.LaFuentePOS.filtered());
-                    }
-                    if (window.LaFuentePOS.loadProducts) {
-                        window.LaFuentePOS.loadProducts().then(function() {
-                            if (window.LaFuentePOS.renderCatTabs) window.LaFuentePOS.renderCatTabs();
-                            if (window.LaFuentePOS.renderPOS && window.LaFuentePOS.filtered) {
-                                window.LaFuentePOS.renderPOS(window.LaFuentePOS.filtered());
-                            }
-                        });
+                    if (window.LaFuentePOS.state.products && window.LaFuentePOS.state.products.length > 0) {
+                        if (window.LaFuentePOS.renderPOS && window.LaFuentePOS.filtered) {
+                            window.LaFuentePOS.renderPOS(window.LaFuentePOS.filtered());
+                        }
+                    } else if (window.LaFuentePOS.loadProducts) {
+                        window.LaFuentePOS.loadProducts();
                     }
                     if (window.LaFuentePOS.updatePosLiveMovement) window.LaFuentePOS.updatePosLiveMovement();
                 }
@@ -564,6 +560,6 @@
             if (btnTopbar) btnTopbar.style.display = 'none';
         });
     </script>
-    <script src="app.js?v=112"></script>
+    <script src="app.js?v=113"></script>
 </body>
 </html>
