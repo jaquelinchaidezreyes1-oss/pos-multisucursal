@@ -350,8 +350,14 @@
         } catch(e) {}
     }
 
-    // Ejecutar compactación preventiva al arrancar para liberar espacio en la PC de Calzada
-    compactAndFreeLocalStorage();
+    // Ejecutar compactación preventiva al arrancar solo una vez cada 12 horas (o ante error de cuota) para acelerar el inicio
+    try {
+        const lastCompact = Number(localStorage.getItem("lf_last_compact_ts") || 0);
+        if (!lastCompact || (Date.now() - lastCompact > 43200000)) {
+            compactAndFreeLocalStorage();
+            localStorage.setItem("lf_last_compact_ts", String(Date.now()));
+        }
+    } catch(e) {}
 
     // Caché ligera en memoria para evitar cientos de JSON.parse(localStorage.getItem) síncronos en el hilo principal
     const _lsReadCache = new Map();
@@ -946,7 +952,10 @@
     }
 
     /* ── PURGA INMEDIATA DE VENTAS FANTASMA EN CALZADA (PRESERVANDO 100% CNOP Y DEMÁS SUCURSALES) ── */
+    let _ghostSalesCleanedOnce = false;
     function cleanCalzadaGhostSales() {
+        if (_ghostSalesCleanedOnce) return;
+        _ghostSalesCleanedOnce = true;
         try {
             if (typeof localStorage === "undefined") return;
 
@@ -2073,17 +2082,27 @@
                 } catch(err) {}
             };
 
-            // Conectar stream en vivo ligero (solo 2 conexiones SSE para mantener el navegador ultra rápido)
-            try {
-                const esDay0 = new EventSource(`${RELAY_MIRRORS[0]}/${primaryLiveTopic}/sse`);
-                esDay0.onmessage = handleSseEvent;
-                _dayEventSources.push(esDay0);
-            } catch(e) {}
-            try {
-                const esMesh0 = new EventSource(`${RELAY_MIRRORS[0]}/${LIVE_MESH_TOPIC}/sse`);
-                esMesh0.onmessage = handleMeshEvent;
-                _meshEventSources.push(esMesh0);
-            } catch(e) {}
+            // Conectar stream en vivo ligero con protección anti-bucle si hay error/429 (evita reintentos cada 3s)
+            const attachSafeSseError = (es) => {
+                es.onerror = () => {
+                    try { es.close(); } catch(e) {}
+                    _relayCooldownUntil = Math.max(_relayCooldownUntil, Date.now() + 45000);
+                };
+            };
+            if (Date.now() >= _relayCooldownUntil) {
+                try {
+                    const esDay0 = new EventSource(`${RELAY_MIRRORS[0]}/${primaryLiveTopic}/sse`);
+                    esDay0.onmessage = handleSseEvent;
+                    attachSafeSseError(esDay0);
+                    _dayEventSources.push(esDay0);
+                } catch(e) {}
+                try {
+                    const esMesh0 = new EventSource(`${RELAY_MIRRORS[0]}/${LIVE_MESH_TOPIC}/sse`);
+                    esMesh0.onmessage = handleMeshEvent;
+                    attachSafeSseError(esMesh0);
+                    _meshEventSources.push(esMesh0);
+                } catch(e) {}
+            }
 
             // Sincronización ligera en segundo plano cada 60s (sin saturar CPU, red ni límite de peticiones)
             if (_branchAutoPollTimer) clearInterval(_branchAutoPollTimer);
@@ -4006,7 +4025,7 @@
         } catch(e) {}
 
         // Cargar registros de personalizaciones y productos de todas las sucursales desde la nube (sin borrar productos ni pisar ediciones locales más recientes)
-        if (db) {
+        if (db && !window._supabaseRestricted) {
             try {
                 const {data: catalogRecords} = await safeQuery(db.from("sales").select("*").eq("status", "CATALOG_RECORD").order("created_at", {ascending: false}).limit(50), null, 2500);
                 if (catalogRecords && catalogRecords.length) {
@@ -4126,7 +4145,7 @@
         }
 
         let remoteProducts = [];
-        if (db) {
+        if (db && !window._supabaseRestricted) {
             try {
                 const {data} = await safeQuery(db.from("pos_products_final_view").select("*").eq("is_active", true).order("product_name"), null, 1200);
                 remoteProducts = data || [];
@@ -5665,6 +5684,7 @@
             if (a.is_supply !== b.is_supply) return a.is_supply ? 1 : -1;
             return a.product_name.localeCompare(b.product_name);
         });
+        _filteredBranchCache.key = "";
 
         initInv();
         renderCatTabs();
@@ -5673,11 +5693,27 @@
         return S.products;
     }
 
+    let _filteredBranchCache = { key: "", ts: 0, list: [] };
     function filtered() {
+        const isDesechables = (S.cat === "desechables");
+        const cacheKey = `${S.branchName}|${S.branchId}|${isDesechables ? "1" : "0"}|${S.products.length}`;
+        const nowMs = Date.now();
+        if (_filteredBranchCache.key === cacheKey && (nowMs - _filteredBranchCache.ts < 30000) && _filteredBranchCache.list.length) {
+            let pFast = _filteredBranchCache.list;
+            if (S.cat !== "all") {
+                pFast = pFast.filter(x => String(x.category || "").toLowerCase() === S.cat);
+            }
+            if (S.q.trim()) {
+                const q = S.q.toLowerCase();
+                pFast = pFast.filter(x => String(x.product_name||"").toLowerCase().includes(q) || String(x.product_code||"").toLowerCase().includes(q));
+            }
+            return pFast;
+        }
+
         let p = S.products;
         
         // En el POS no mostramos los insumos puros para venta directa a menos que estén en desechables
-        if (S.cat !== "desechables") {
+        if (!isDesechables) {
             p = p.filter(x => !x.is_supply || x.price > 0);
         }
 
@@ -6671,6 +6707,9 @@
             }
         });
 
+        // Guardar catálogo normalizado en caché rápida para que cambiar de categoría o buscar sea instantáneo (<1ms)
+        _filteredBranchCache = { key: cacheKey, ts: Date.now(), list: p.slice() };
+
         if (S.cat !== "all") {
             p = p.filter(x => String(x.category || "").toLowerCase() === S.cat);
         }
@@ -6684,17 +6723,26 @@
     function renderCatTabs() {
         const c = document.getElementById("category-tabs");
         if (!c) return;
-        c.innerHTML = CATS.map(cat => {
-            const a = S.cat === cat.id;
-            return `<button type="button" class="cat-tab${a ? " cat-tab-active" : ""}" data-cat="${cat.id}">
-                <span>${cat.e}</span> <span>${cat.label}</span>
-            </button>`;
-        }).join("");
-        c.querySelectorAll(".cat-tab").forEach(btn => btn.addEventListener("click", () => {
-            S.cat = btn.dataset.cat;
-            renderCatTabs();
-            renderPOS(filtered());
-        }));
+        if (!c._catTabsBuilt) {
+            c._catTabsBuilt = true;
+            c.innerHTML = CATS.map(cat => {
+                const a = S.cat === cat.id;
+                return `<button type="button" class="cat-tab${a ? " cat-tab-active" : ""}" data-cat="${cat.id}">
+                    <span>${cat.e}</span> <span>${cat.label}</span>
+                </button>`;
+            }).join("");
+            c.addEventListener("click", (e) => {
+                const btn = e.target.closest(".cat-tab");
+                if (!btn) return;
+                S.cat = btn.dataset.cat;
+                renderCatTabs();
+                renderPOS(filtered());
+            });
+            return;
+        }
+        c.querySelectorAll(".cat-tab").forEach(btn => {
+            btn.classList.toggle("cat-tab-active", btn.dataset.cat === S.cat);
+        });
     }
 
     /* ── BARRA DE ESTADO EN PUNTO DE VENTA (SIN MONTOS ACUMULADOS POR PRIVACIDAD EN PANTALLA DOBLE) ── */
@@ -7106,30 +7154,24 @@
             payBtn.style.opacity = "1";
         }
 
-        c.querySelectorAll(".btn-qty-minus").forEach(btn => btn.addEventListener("click", () => {
-            const idx = Number(btn.dataset.idx);
-            if (S.cart[idx]) {
-                S.cart[idx].quantity--;
-                if (S.cart[idx].quantity <= 0) S.cart.splice(idx, 1);
+        if (!c._cartDelegated) {
+            c._cartDelegated = true;
+            c.addEventListener("click", (e) => {
+                const btn = e.target.closest(".btn-qty-minus, .btn-qty-plus, .btn-qty-del");
+                if (!btn) return;
+                const idx = Number(btn.dataset.idx);
+                if (!S.cart[idx]) return;
+                if (btn.classList.contains("btn-qty-minus")) {
+                    S.cart[idx].quantity--;
+                    if (S.cart[idx].quantity <= 0) S.cart.splice(idx, 1);
+                } else if (btn.classList.contains("btn-qty-plus")) {
+                    S.cart[idx].quantity++;
+                } else if (btn.classList.contains("btn-qty-del")) {
+                    S.cart.splice(idx, 1);
+                }
                 renderCart();
-            }
-        }));
-
-        c.querySelectorAll(".btn-qty-plus").forEach(btn => btn.addEventListener("click", () => {
-            const idx = Number(btn.dataset.idx);
-            if (S.cart[idx]) {
-                S.cart[idx].quantity++;
-                renderCart();
-            }
-        }));
-
-        c.querySelectorAll(".btn-qty-del").forEach(btn => btn.addEventListener("click", () => {
-            const idx = Number(btn.dataset.idx);
-            if (S.cart[idx]) {
-                S.cart.splice(idx, 1);
-                renderCart();
-            }
-        }));
+            });
+        }
     }
 
     let _isProcessingSale = false;
@@ -7216,6 +7258,7 @@
             }
         }
         _lastSalesFetchTime = Date.now();
+        _localBranchSalesCache.ts = 0;
 
         // Guardar última venta registrada para reimpresión directa
         lw("last_printed_sale", saleRecord);
@@ -18837,46 +18880,42 @@
 ];
 
 
+    let _localBranchSalesCache = { ts: 0, all: null };
     function getLocalBranchSales(canonicalTarget = null) {
-        const out = [];
-        const seen = new Set();
-        const add = (s) => {
-            if (!s || isSystemNonSaleRecord(s)) return;
-            const sid = String(s.id || s.sale_number || s.local_id || "");
-            if (sid && seen.has(sid)) return;
-            if (canonicalTarget && resolveCanonicalBranch(s) !== canonicalTarget) return;
-            if (sid) seen.add(sid);
-            out.push(s);
-        };
-        const sources = [
-            _sessionSales,
-            lr("sales", []),
-            lr("pending_sync_sales", []),
-            lr("all_sales", []),
-            gr("all_sales", []),
-            lr("all_printed_tickets", []),
-            lr("last_printed_sale") ? [lr("last_printed_sale")] : [],
-            lr("calzada_sales", []),
-            lr("calzada_today_sales", []),
-            lr("mollotes_sales", []),
-            lr("rescate_sales", []),
-            lr("tagarete_1_sales", []),
-            lr("tagarete_2_sales", []),
-            lr("cnop_sales", [])
-        ];
-        BRANCH_NAMES.forEach(bn => {
-            const slug = bn.toLowerCase().replace(/\s+/g, "_");
-            const bRaw = lr(slug + "_sales", []);
-            if (Array.isArray(bRaw)) sources.push(bRaw);
-        });
-        for (let i = 1; i <= 6; i++) {
-            const bRaw = lr("branch-" + i + "_sales", []);
-            if (Array.isArray(bRaw)) sources.push(bRaw);
+        const nowMs = Date.now();
+        let allList = _localBranchSalesCache.all;
+        if (!allList || (nowMs - _localBranchSalesCache.ts > 4000)) {
+            const out = [];
+            const seen = new Set();
+            const add = (s) => {
+                if (!s || isSystemNonSaleRecord(s)) return;
+                const sid = String(s.id || s.sale_number || s.local_id || "");
+                if (sid && seen.has(sid)) return;
+                if (sid) seen.add(sid);
+                out.push(s);
+            };
+            const sources = [
+                _sessionSales,
+                lr("sales", []),
+                lr("pending_sync_sales", []),
+                gr("all_sales", []),
+                lr("last_printed_sale") ? [lr("last_printed_sale")] : [],
+                lr("calzada_sales", []),
+                lr("calzada_today_sales", []),
+                lr("mollotes_sales", []),
+                lr("rescate_sales", []),
+                lr("tagarete_1_sales", []),
+                lr("tagarete_2_sales", []),
+                lr("cnop_sales", [])
+            ];
+            sources.forEach(src => {
+                if (Array.isArray(src)) src.forEach(add);
+            });
+            allList = out;
+            _localBranchSalesCache = { ts: nowMs, all: allList };
         }
-        sources.forEach(src => {
-            if (Array.isArray(src)) src.forEach(add);
-        });
-        return out;
+        if (!canonicalTarget) return allList.slice();
+        return allList.filter(s => resolveCanonicalBranch(s) === canonicalTarget);
     }
 
     window.forceExtractAllBranchesForSU = async function(targetDateStr = null) {
@@ -19215,56 +19254,24 @@
             _sessionSales.forEach(addSaleToMap);
         }
 
-        // 1. Cargar explícitamente desde todas las llaves locales de sucursales conocidas
+        // 1. Cargar desde las llaves locales de sucursales conocidas usando la caché rápida en memoria
         const branchKeySuffixes = [
-            "branch-1", "branch-2", "branch-3", "branch-4", "branch-5", "branch-6",
-            "c188dd82-7faf-41b8-948b-af8e789facba",
-            "calzada", "rescate", "mollotes", "tagarete_1", "tagarete_2", "cnop",
-            "tagarete 1", "tagarete 2", "la fuente calzada", "la_fuente_calzada", "calzada_today"
+            "calzada", "rescate", "mollotes", "tagarete_1", "tagarete_2", "cnop", "calzada_today"
         ];
         branchKeySuffixes.forEach(bSuffix => {
-            try {
-                const raw = localStorage.getItem("lf_" + bSuffix + "_sales");
-                if (raw) {
-                    const parsed = JSON.parse(raw);
-                    if (Array.isArray(parsed)) parsed.forEach(addSaleToMap);
-                }
-            } catch(e) {}
+            const parsed = lr(bSuffix + "_sales", []);
+            if (Array.isArray(parsed)) parsed.forEach(addSaleToMap);
         });
 
-        // 2. Cargar ventas globales, locales activas, tickets impresos y última venta registrada
+        // 2. Cargar ventas globales, locales activas y última venta registrada
         const lastPrinted = lr("last_printed_sale", null);
         if (lastPrinted) addSaleToMap(lastPrinted);
-
-        const printedTickets = lr("all_printed_tickets", []);
-        if (Array.isArray(printedTickets)) printedTickets.forEach(addSaleToMap);
-
-        const calzToday = lr("calzada_today_sales", []);
-        if (Array.isArray(calzToday)) calzToday.forEach(addSaleToMap);
 
         const gSales = gr("all_sales", []);
         if (Array.isArray(gSales)) gSales.forEach(addSaleToMap);
 
         const curSales = lr("sales", []);
         if (Array.isArray(curSales)) curSales.forEach(addSaleToMap);
-
-        // 3. Escaneo de cualquier otra llave en localStorage
-        try {
-            if (typeof localStorage !== "undefined") {
-                for (let i = 0; i < localStorage.length; i++) {
-                    const key = localStorage.key(i);
-                    if (key && (key.startsWith("lf_") && key.includes("sales"))) {
-                        try {
-                            const raw = localStorage.getItem(key);
-                            if (raw && raw.startsWith("[")) {
-                                const parsed = JSON.parse(raw);
-                                if (Array.isArray(parsed)) parsed.forEach(addSaleToMap);
-                            }
-                        } catch(e) {}
-                    }
-                }
-            }
-        } catch(e) {}
 
         // 4. Fusionar y deduplicar con las ventas remotas de Supabase
         remoteSales.forEach(s => {
@@ -19573,6 +19580,10 @@
 
         const targetList = S.salesTab === "cancelled" ? cancelledSales : activeSales;
 
+        const salesRenderLimit = S.salesRenderLimit || 80;
+        const visibleTargetList = (S.salesSearchQuery || targetList.length <= salesRenderLimit) ? targetList : targetList.slice(0, salesRenderLimit);
+        const hiddenSalesCount = targetList.length - visibleTargetList.length;
+
         const currentBranchDisplayName = S.branches.find(b => String(b.id) === String(activeBranchFilter))?.name || S.branchName;
 
         const branchSelectHtml = S.isSU ? `
@@ -19751,7 +19762,7 @@
         <!-- LISTA DE TICKETS Y VENTAS -->
         ${targetList.length ? `
         <div id="sales-list-cards-container" style="display:flex;flex-direction:column;gap:12px">
-            ${targetList.map(s => {
+            ${visibleTargetList.map(s => {
                 const isCan = String(s.status||"").toUpperCase() === "CANCELLED";
                 const isCard = s.payment_method === "card";
                 const shiftCat = getShiftCategory(s);
@@ -19806,6 +19817,12 @@
                     </div>
                 </article>`;
             }).join("")}
+            ${hiddenSalesCount > 0 ? `
+            <div style="text-align:center;padding:10px 0">
+                <button type="button" id="btn-show-more-sales" style="padding:10px 22px;background:linear-gradient(135deg,#fff,#fceed3);color:var(--wine-950);border:1.5px solid var(--gold-400);border-radius:10px;font-weight:900;font-size:12.5px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.15)">
+                    📋 Mostrar más tickets (${hiddenSalesCount} restantes de ${targetList.length})
+                </button>
+            </div>` : ''}
         </div>` : `
         <div class="empty-state" style="padding:34px;text-align:center">
             <p style="color:var(--text-muted);margin:0 0 12px;font-size:14px;font-weight:700">No hay ventas registradas con los filtros seleccionados.</p>
@@ -19826,6 +19843,11 @@
                 await loadSales();
             }
         }));
+
+        document.getElementById("btn-show-more-sales")?.addEventListener("click", async () => {
+            S.salesRenderLimit = (S.salesRenderLimit || 80) + 120;
+            await loadSales(true);
+        });
 
         document.getElementById("btn-view-all-sales-hist")?.addEventListener("click", async () => {
             S.salesFilterDate = "all";
@@ -21215,7 +21237,7 @@
         });
 
         // 3. Consultar Supabase turnos y aperturas registradas
-        if (db) {
+        if (db && !window._supabaseRestricted) {
             try {
                 const {data: shiftSales} = await safeQuery(db.from("sales").select("*").eq("status", "SHIFT_RECORD").order("created_at", {ascending:false}), null, 3000);
                 if (shiftSales && shiftSales.length) {
@@ -21242,7 +21264,7 @@
         }
 
         // 4. Consultar Supabase si existen cortes registrados
-        if (db) {
+        if (db && !window._supabaseRestricted) {
             try {
                 const {data} = await safeQuery(db.from("cash_cuts").select("*").order("created_at", {ascending:false}), null, 4000);
                 if (data && data.length) {
@@ -21566,8 +21588,8 @@
             c.innerHTML = `<div style="padding:24px;text-align:center"><div class="loading-spinner"></div><p style="margin-top:10px;color:var(--text-muted)">Cargando centro de daños y avisos…</p></div>`;
         }
 
-        // 1. Cargar mermas y avisos desde la nube (Supabase)
-        if (db) {
+        // 1. Cargar mermas y avisos desde la nube (Supabase) solo si no está restringido
+        if (db && !window._supabaseRestricted) {
             try {
                 const {data: cloudRecords} = await safeQuery(db.from("sales").select("*").in("status", ["DAMAGE_RECORD", "NOTICE_RECORD"]).order("created_at", {ascending: false}).limit(100), null, 2500);
                 if (cloudRecords && cloudRecords.length) {
@@ -23483,7 +23505,18 @@
         try {
             CloudBackupRelay.startLiveStream();
         } catch(e) {}
-        if (!db) return;
+        if (!db || window._supabaseRestricted) {
+            if (window._syncTimer) clearInterval(window._syncTimer);
+            window._syncTimer = setInterval(triggerLiveNetworkSync, 120000);
+            if (!window._syncFocusListenersBound) {
+                window._syncFocusListenersBound = true;
+                window.addEventListener("focus", triggerLiveNetworkSync);
+                document.addEventListener("visibilitychange", () => {
+                    if (document.visibilityState === "visible") triggerLiveNetworkSync();
+                });
+            }
+            return;
+        }
         if (realtimeChannel) {
             try { db.removeChannel(realtimeChannel); } catch(e) {}
         }
