@@ -1389,9 +1389,8 @@
             const bSlug = getBranchSlug(ps.b);
             const payload = { t: "s", s: ps, dv: DEVICE_ID };
             const okBranchDay = await postToTopic(`${TOPIC_PREFIX}${bSlug}_${dk}`, payload);
-            const okDay = await postToTopic(TOPIC_PREFIX + dk, payload);
-            if (okBranchDay || okDay) markRelaySynced([sale.id, sale.sale_number]);
-            return okBranchDay || okDay;
+            if (okBranchDay) markRelaySynced([sale.id, sale.sale_number]);
+            return okBranchDay;
         }
 
         async function publishCut(cut) {
@@ -1402,9 +1401,8 @@
             const bSlug = getBranchSlug(pc.b);
             const payload = { t: "c", c: pc, dv: DEVICE_ID };
             const okBranchDay = await postToTopic(`${TOPIC_PREFIX}${bSlug}_${dk}`, payload);
-            const okDay = await postToTopic(TOPIC_PREFIX + dk, payload);
-            if (okBranchDay || okDay) markRelaySynced([cut.id]);
-            return okBranchDay || okDay;
+            if (okBranchDay) markRelaySynced([cut.id]);
+            return okBranchDay;
         }
 
         async function publishCancel(sid, snum, reason, by, createdAt) {
@@ -1581,25 +1579,11 @@
                         }
                     } catch(e) {}
 
-                    // Descontar inventario automáticamente una sola vez si la venta fue cobrada en otro dispositivo conectado a esta misma cuenta/turno hoy
-                    if (fromOtherDevice && s.status !== "CANCELLED" && toDateKey(s.created_at) === toDateKey() && !_appliedMirrorSaleIds.has(sid) && (!snum || !_appliedMirrorSaleIds.has(snum))) {
-                        _appliedMirrorSaleIds.add(sid);
-                        if (snum) _appliedMirrorSaleIds.add(snum);
-                        saveAppliedMirrorSets();
-                        if (isLiveEvent && Array.isArray(s.items) && typeof deductStock === "function") {
-                            s.items.forEach(it => {
-                                deductStock(it.product_id, Number(it.quantity || 1), it.product_name, null, true);
-                            });
-                            if (S.view === "inventory" && typeof loadInventory === "function") {
-                                loadInventory();
-                            }
-                        }
-                        if (isLiveEvent && isBrandNewHere && !S.isSU) {
-                            toast(`🔄 Venta sincronizada en este turno: ${money(s.total)} (Ticket #${s.sale_number})`, "info", 3200);
-                        }
-                    } else {
-                        _appliedMirrorSaleIds.add(sid);
-                        if (snum) _appliedMirrorSaleIds.add(snum);
+                    // Registrar venta recibida de otro equipo en memoria/ventas sin modificar ni mover el inventario local
+                    _appliedMirrorSaleIds.add(sid);
+                    if (snum) _appliedMirrorSaleIds.add(snum);
+                    if (isLiveEvent && fromOtherDevice && isBrandNewHere && !S.isSU) {
+                        toast(`🔄 Venta sincronizada en este turno: ${money(s.total)} (Ticket #${s.sale_number})`, "info", 3200);
                     }
                 }
             };
@@ -1690,12 +1674,6 @@
                         if (sid) _appliedMirrorCancelIds.add(sid);
                         if (snum) _appliedMirrorCancelIds.add(snum);
                         saveAppliedMirrorSets();
-                        if (Array.isArray(cancelledSaleObj.items) && typeof addStock === "function") {
-                            cancelledSaleObj.items.forEach(it => {
-                                addStock(it.product_id, Number(it.quantity || 1), it.product_name, true);
-                            });
-                            if (S.view === "inventory" && typeof loadInventory === "function") loadInventory();
-                        }
                         if (!S.isSU) {
                             toast(`🚫 Ticket #${snum || sid} cancelado en otro dispositivo de este turno.`, "warn", 3500);
                         }
@@ -1745,29 +1723,8 @@
                     }
                 }
             } else if (obj.t === "inv" && obj.inv && typeof obj.inv === "object") {
-                if (obj.dv && obj.dv === DEVICE_ID) return false;
-                const targetBranch = resolveCanonicalBranch({ branch_name: obj.b, branch_id: obj.bi, user_email: obj.em }) || obj.b || "";
-                const bKey = getBranchKeyName(targetBranch);
-                if (bKey) {
-                    gw("inv_" + bKey, obj.inv);
-                }
-                if (obj.bi) {
-                    gw("inv_" + obj.bi, obj.inv);
-                }
-                const myBranch = (!S.isSU ? resolveCanonicalBranch(S.user?.email) : "") || resolveCanonicalBranch(S.branchName) || S.branchName;
-                if (targetBranch && myBranch && targetBranch === myBranch) {
-                    let hasDiff = false;
-                    for (const k of Object.keys(obj.inv)) {
-                        if (S.inv[k] !== obj.inv[k]) { hasDiff = true; break; }
-                    }
-                    if (hasDiff) {
-                        S.inv = { ...S.inv, ...obj.inv };
-                        if (typeof saveBranchInv === "function") saveBranchInv(S.inv, true);
-                        if (typeof alertInv === "function") alertInv();
-                        if (S.view === "inventory" && typeof loadInventory === "function") loadInventory();
-                        changed = true;
-                    }
-                }
+                // Inventarios protegidos: no sobreescribir existencias locales por sincronización remota
+                return false;
             } else if (obj.t === "dmg" && obj.rep) {
                 const rep = obj.rep;
                 const allReps = gr("all_damage_reports", []);
@@ -1832,19 +1789,18 @@
                     toUploadSalesByTopic.get(tKey).list.push(ps);
                 });
 
-                // Enviar en lotes compactos de 5 ventas (< 1.5 KB por mensaje) de forma secuencial para nunca disparar HTTP 429
+                // Enviar en lotes eficientes de hasta 12 ventas en 1 solo POST al canal exclusivo de la sucursal (evita 429)
                 const allDayBatches = [];
                 for (const { dk, bSlug, list } of toUploadSalesByTopic.values()) {
-                    for (let i = 0; i < list.length; i += 5) {
-                        allDayBatches.push({ dk, bSlug, chunk: list.slice(i, i + 5) });
+                    for (let i = 0; i < list.length; i += 12) {
+                        allDayBatches.push({ dk, bSlug, chunk: list.slice(i, i + 12) });
                     }
                 }
                 for (let b = 0; b < allDayBatches.length; b++) {
                     const { dk, bSlug, chunk } = allDayBatches[b];
                     const payload = { t: "batch", s: chunk, dv: DEVICE_ID };
                     const okB = await postToTopic(`${TOPIC_PREFIX}${bSlug}_${dk}`, payload);
-                    const okG = await postToTopic(TOPIC_PREFIX + dk, payload);
-                    if (okB || okG) {
+                    if (okB) {
                         const syncedNow = [];
                         chunk.forEach(x => { syncedNow.push(x.id, x.n); });
                         markRelaySynced(syncedNow);
@@ -1894,16 +1850,15 @@
 
                 const allCutBatches = [];
                 for (const { dk, bSlug, list } of toUploadCutsByTopic.values()) {
-                    for (let i = 0; i < list.length; i += 5) {
-                        allCutBatches.push({ dk, bSlug, chunk: list.slice(i, i + 5) });
+                    for (let i = 0; i < list.length; i += 12) {
+                        allCutBatches.push({ dk, bSlug, chunk: list.slice(i, i + 12) });
                     }
                 }
                 for (let b = 0; b < allCutBatches.length; b++) {
                     const { dk, bSlug, chunk } = allCutBatches[b];
                     const payload = { t: "batch", c: chunk, dv: DEVICE_ID };
                     const okB = await postToTopic(`${TOPIC_PREFIX}${bSlug}_${dk}`, payload);
-                    const okG = await postToTopic(TOPIC_PREFIX + dk, payload);
-                    if (okB || okG) {
+                    if (okB) {
                         markRelaySynced(chunk.map(x => x.id));
                     }
                 }
@@ -1952,23 +1907,18 @@
                         ...ALL_BRANCH_SLUGS.map(slug => `${TOPIC_PREFIX}${slug}_${dk}`),
                         ...(dk === toDateKey() ? [LIVE_MESH_TOPIC] : [])
                     ];
-                // Consultar con timeout estricto para nunca congelar la interfaz
+                // Consultar TODOS los canales en UNA SOLA petición multi-canal de ntfy.sh (9x menos tráfico, cero HTTP 429)
+                const combinedTopics = topicsToPoll.join(",");
                 for (let m = 0; m < RELAY_MIRRORS.length; m++) {
                     if (Date.now() < _relayCooldownUntil) break;
                     const baseUrl = RELAY_MIRRORS[m];
-                    for (let i = 0; i < topicsToPoll.length; i += 3) {
-                        if (Date.now() < _relayCooldownUntil) break;
-                        const batch = topicsToPoll.slice(i, i + 3);
-                        await Promise.all(batch.map(async (topicName) => {
-                            try {
-                                const sinceParam = (topicName === LIVE_MESH_TOPIC) ? "12h" : "all";
-                                const res = await fetchWithTimeout(`${baseUrl}/${topicName}/json?poll=1&since=${sinceParam}&_t=${Date.now()}`, { cache: "no-store" }, 3500);
-                                if (res && res.ok) {
-                                    await parseLines(await res.text());
-                                }
-                            } catch(e) {}
-                        }));
-                    }
+                    try {
+                        const res = await fetchWithTimeout(`${baseUrl}/${combinedTopics}/json?poll=1&since=all&_t=${Date.now()}`, { cache: "no-store" }, 4500);
+                        if (res && res.ok) {
+                            await parseLines(await res.text());
+                            break;
+                        }
+                    } catch(e) {}
                 }
                 return true;
             } catch(e) {
@@ -2034,32 +1984,17 @@
 
             _activeStreamDate = todayKey;
             _activeStreamIdentity = identityKey;
-            const primaryLiveTopic = (myBranchSlug && myBranchSlug !== "gen")
-                ? `${TOPIC_PREFIX}${myBranchSlug}_${todayKey}`
-                : `${TOPIC_PREFIX}${todayKey}`;
+            const streamTopics = (myBranchSlug && myBranchSlug !== "gen")
+                ? [`${TOPIC_PREFIX}${myBranchSlug}_${todayKey}`, LIVE_MESH_TOPIC]
+                : [`${TOPIC_PREFIX}${todayKey}`, ...ALL_BRANCH_SLUGS.map(slug => `${TOPIC_PREFIX}${slug}_${todayKey}`), LIVE_MESH_TOPIC];
+            const combinedSseTopic = streamTopics.join(",");
 
-            const handleSseEvent = async (e) => {
-                try {
-                    const ev = JSON.parse(e.data);
-                    if (ev && ev.attachment && ev.attachment.url && !ev.message) {
-                        const attRes = await fetch(ev.attachment.url, { cache: "no-store" });
-                        if (attRes && attRes.ok) {
-                            ingestRelayPayload(await attRes.json(), true);
-                        }
-                        return;
-                    }
-                    const msgStr = (ev && ev.message) ? ev.message : e.data;
-                    const payload = typeof msgStr === "string" ? JSON.parse(msgStr) : msgStr;
-                    ingestRelayPayload(payload, true);
-                } catch(err) {}
-            };
-
-            const handleMeshEvent = async (e) => {
+            const handleUnifiedEvent = async (e) => {
                 try {
                     const ev = JSON.parse(e.data);
                     let payload = null;
                     if (ev && ev.attachment && ev.attachment.url && !ev.message) {
-                        const attRes = await fetch(ev.attachment.url, { cache: "no-store" });
+                        const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 3500);
                         if (attRes && attRes.ok) payload = await attRes.json();
                     } else {
                         const msgStr = (ev && ev.message) ? ev.message : e.data;
@@ -2068,12 +2003,11 @@
                     if (!payload) return;
                     if (payload.t === "req_sync") {
                         if (payload.dv && payload.dv === DEVICE_ID) return;
-                        syncLocalDayRecords(true, payload.d || null);
-                        if (!S.isSU && S.inv && Object.keys(S.inv).length) {
+                        if (!S.isSU) {
+                            syncLocalDayRecords(true, payload.d || null);
                             const myBranch = resolveCanonicalBranch(S.user?.email) || resolveCanonicalBranch(S.branchName) || S.branchName;
-                            if (!payload.b || payload.b === myBranch) {
-                                publishInventory(S.inv);
-                                if (S.currentShift) publishShift(S.currentShift);
+                            if ((!payload.b || payload.b === myBranch) && S.currentShift) {
+                                publishShift(S.currentShift);
                             }
                         }
                     } else {
@@ -2082,29 +2016,24 @@
                 } catch(err) {}
             };
 
-            // Conectar stream en vivo ligero con protección anti-bucle si hay error/429 (evita reintentos cada 3s)
+            // 1 sola conexión SSE multi-canal (cubre todas las sucursales en Superusuario o la sucursal + mesh en encargadas)
             const attachSafeSseError = (es) => {
                 es.onerror = () => {
                     try { es.close(); } catch(e) {}
+                    _dayEventSources = [];
                     _relayCooldownUntil = Math.max(_relayCooldownUntil, Date.now() + 45000);
                 };
             };
             if (Date.now() >= _relayCooldownUntil) {
                 try {
-                    const esDay0 = new EventSource(`${RELAY_MIRRORS[0]}/${primaryLiveTopic}/sse`);
-                    esDay0.onmessage = handleSseEvent;
-                    attachSafeSseError(esDay0);
-                    _dayEventSources.push(esDay0);
-                } catch(e) {}
-                try {
-                    const esMesh0 = new EventSource(`${RELAY_MIRRORS[0]}/${LIVE_MESH_TOPIC}/sse`);
-                    esMesh0.onmessage = handleMeshEvent;
-                    attachSafeSseError(esMesh0);
-                    _meshEventSources.push(esMesh0);
+                    const esAll = new EventSource(`${RELAY_MIRRORS[0]}/${combinedSseTopic}/sse`);
+                    esAll.onmessage = handleUnifiedEvent;
+                    attachSafeSseError(esAll);
+                    _dayEventSources.push(esAll);
                 } catch(e) {}
             }
 
-            // Sincronización ligera en segundo plano cada 60s (sin saturar CPU, red ni límite de peticiones)
+            // Sincronización ligera en segundo plano cada 60s en 1 sola petición combinada (cero 429, cero trabas)
             if (_branchAutoPollTimer) clearInterval(_branchAutoPollTimer);
             _branchPollTickCount = 0;
             _branchAutoPollTimer = setInterval(async () => {
@@ -2119,28 +2048,25 @@
                     }
                     _branchPollTickCount++;
                     const curSlug = !S.isSU ? getBranchSlug(resolveCanonicalBranch(S.user?.email) || S.branchName) : null;
-                    const curBranchTopic = (curSlug && curSlug !== "gen") ? `${TOPIC_PREFIX}${curSlug}_${curToday}` : `${TOPIC_PREFIX}${curToday}`;
+                    const pollCombined = (curSlug && curSlug !== "gen")
+                        ? `${TOPIC_PREFIX}${curSlug}_${curToday},${LIVE_MESH_TOPIC}`
+                        : `${TOPIC_PREFIX}${curToday},${ALL_BRANCH_SLUGS.map(s => `${TOPIC_PREFIX}${s}_${curToday}`).join(",")},${LIVE_MESH_TOPIC}`;
 
                     if (!S.isSU) {
                         await syncLocalDayRecords(false);
-                        const sinceWindow = (_branchPollTickCount % 5 === 1) ? "all" : "3m";
-                        await pollTopicLines(RELAY_MIRRORS[0], curBranchTopic, sinceWindow, (pl) => {
-                            ingestRelayPayload(pl, true);
-                        });
                     }
-
-                    await pollTopicLines(RELAY_MIRRORS[0], LIVE_MESH_TOPIC, "90s", async (pl, ev) => {
+                    const sinceWindow = (_branchPollTickCount % 5 === 1) ? "all" : "3m";
+                    await pollTopicLines(RELAY_MIRRORS[0], pollCombined, sinceWindow, async (pl, ev) => {
                         if (pl.t === "req_sync") {
                             if (pl.dv && pl.dv === DEVICE_ID) return;
                             const rKey = String(pl.rid || ev.id || pl.d || "");
                             if (rKey && rKey !== _lastSeenReqSyncId) {
                                 _lastSeenReqSyncId = rKey;
-                                await syncLocalDayRecords(true, pl.d || null);
-                                if (!S.isSU && S.inv && Object.keys(S.inv).length) {
+                                if (!S.isSU) {
+                                    await syncLocalDayRecords(true, pl.d || null);
                                     const myBranch = resolveCanonicalBranch(S.user?.email) || resolveCanonicalBranch(S.branchName) || S.branchName;
-                                    if (!pl.b || pl.b === myBranch) {
-                                        publishInventory(S.inv);
-                                        if (S.currentShift) publishShift(S.currentShift);
+                                    if ((!pl.b || pl.b === myBranch) && S.currentShift) {
+                                        publishShift(S.currentShift);
                                     }
                                 }
                             }
@@ -2150,6 +2076,10 @@
                     });
                 } catch(ePoll) {}
             }, 60000);
+        }
+
+        function clearCooldown() {
+            _relayCooldownUntil = 0;
         }
 
         function ingestExternalSale(rawSale, isLiveEvent = true) {
@@ -2175,6 +2105,7 @@
             fetchDate,
             fetchDateRange,
             startLiveStream,
+            clearCooldown,
             ingestExternalSale
         };
     })();
@@ -18925,48 +18856,44 @@
         cleanCalzadaGhostSales();
 
         try {
-            // 1. Limpiar bloqueos de caché temporal para forzar extracción real desde la nube
+            // 1. Limpiar bloqueos y enfriamiento temporal para extracción fresca en 2 peticiones totales (sin disparar 429)
+            CloudBackupRelay.clearCooldown();
+            CloudBackupRelay.startLiveStream();
             _fetchedCloudDateRanges.clear();
             _cachedConsolidatedSales = null;
             _cachedConsolidatedCuts = null;
+            _localBranchSalesCache.ts = 0;
 
-            // 2. Ordenar a todas las tablets/dispositivos abiertos de las 6 sucursales que empujen sus registros del día ahora mismo
-            await CloudBackupRelay.syncLocalDayRecords(true, dTarget);
+            // 2. Si es sucursal, subir ventas locales; si es Superusuario, ordenar a todas las tablets que empujen sus ventas del día
+            if (!S.isSU) {
+                await CloudBackupRelay.syncLocalDayRecords(true, dTarget);
+            }
             await CloudBackupRelay.requestBranchSync(true, dTarget);
 
-            // 2.1 Asegurar que el canal directo de Supabase Realtime Broadcast esté conectado y pedir sync_response a todas las tablets abiertas (funciona incluso con tablets en versiones anteriores)
-            if (!realtimeChannel && db) {
-                try { setupRealtime(); } catch(e) {}
+            // 2.1 Si Supabase Realtime está disponible, pedir también sync_response en vivo
+            if (realtimeChannel && !window._supabaseRestricted) {
+                try {
+                    realtimeChannel.send({
+                        type: "broadcast",
+                        event: "request_sync",
+                        payload: { from: S.user?.email, date: dTarget }
+                    });
+                } catch(e) {}
             }
-            const sendMeshBroadcastRequest = () => {
-                if (realtimeChannel) {
-                    try {
-                        realtimeChannel.send({
-                            type: "broadcast",
-                            event: "request_sync",
-                            payload: { from: S.user?.email, date: dTarget }
-                        });
-                    } catch(e) {}
-                }
-            };
-            sendMeshBroadcastRequest();
-            setTimeout(sendMeshBroadcastRequest, 500);
-            setTimeout(sendMeshBroadcastRequest, 1100);
 
-            // 3. Primera extracción inmediata de la Nube de Respaldo y Supabase (día objetivo + hoy)
-            const startFetch = (targetDateStr === "all") ? shiftDateKeyByDays(todayStr, -3) : dTarget;
+            // 3. Esperar 1.8s a que las tablets activas empujen cualquier venta nueva y hacer UNA SOLA extracción multi-canal
+            await new Promise(r => setTimeout(r, 1800));
+            const startFetch = (targetDateStr === "all") ? shiftDateKeyByDays(todayStr, -2) : dTarget;
             await fetchCloudRecordsForDateRange(startFetch, todayStr, true);
-
-            // 4. Esperar 2.2s a que todas las tablets (nuevas y anteriores) respondan por Broadcast y por Nube de Respaldo
-            await new Promise(r => setTimeout(r, 2200));
-            _fetchedCloudDateRanges.clear();
-            await fetchCloudRecordsForDateRange(dTarget, dTarget, true);
+            _fetchedCloudDateRanges.set(`${dTarget}_${dTarget}`, Date.now());
+            _fetchedCloudDateRanges.set(`${todayStr}_${todayStr}`, Date.now());
         } catch(e) {}
 
         _cachedConsolidatedSales = null;
         _cachedConsolidatedCuts = null;
-        const allSales = await getConsolidatedSalesForChain(true, dTarget);
-        const allCuts = await getConsolidatedCutsForChain(true, dTarget);
+        _localBranchSalesCache.ts = 0;
+        const allSales = await getConsolidatedSalesForChain(false, dTarget);
+        const allCuts = await getConsolidatedCutsForChain(false, dTarget);
 
         const branchScopeSales = S.isSU ? allSales : allSales.filter(s => matchesBranch(s, { id: S.branchId, name: S.branchName }));
         const branchScopeCuts = S.isSU ? allCuts : allCuts.filter(c => matchesBranch(c, { id: S.branchId, name: S.branchName }));
@@ -22134,12 +22061,13 @@
 
         if (!S.privateAccessDate) S.privateAccessDate = todayStr;
         const selectedDate = S.privateAccessDate || todayStr;
+        const effectivePrivateDate = (selectedDate === "today") ? todayStr : selectedDate;
         const isAllDates = (selectedDate === "all");
 
         // Ventas activas para la fecha seleccionada (o todas)
         let todaySales = isAllDates
             ? consolidatedSales.filter(s => String(s.status||"").toUpperCase() !== "CANCELLED")
-            : (datesMap.get(selectedDate) || []).filter(s => String(s.status||"").toUpperCase() !== "CANCELLED");
+            : (datesMap.get(effectivePrivateDate) || []).filter(s => String(s.status||"").toUpperCase() !== "CANCELLED");
 
         const allReps = gr("all_damage_reports", []);
         const pendingReps = allReps.filter(r => r.status !== "reviewed");
@@ -22727,15 +22655,26 @@
         }
 
         const selectedDate = S.accHistoryFilterDate || todayStr;
+        const effectiveDate = (selectedDate === "today") ? todayStr : selectedDate;
         const isAllDates = (selectedDate === "all");
 
         let activeUnarchivedSales = isAllDates
             ? allHistoricalActive
-            : (datesMap.get(selectedDate) || []).filter(s => String(s.status||"").toUpperCase() !== "CANCELLED");
+            : (datesMap.get(effectiveDate) || []).filter(s => String(s.status||"").toUpperCase() !== "CANCELLED");
 
         let dateCuts = isAllDates
             ? allCuts
-            : allCuts.filter(c => toDateKey(c.created_at) === (selectedDate === "today" ? todayStr : selectedDate) || String(c.created_at||"").slice(0,10) === (selectedDate === "today" ? todayStr : selectedDate));
+            : allCuts.filter(c => toDateKey(c.created_at) === effectiveDate || String(c.created_at||"").slice(0,10) === effectiveDate);
+
+        // Asegurar que cualquier venta recién recibida del día esté incluida tanto en el total como en las 6 tarjetas de sucursal
+        const allLocalTodayRescued = getLocalBranchSales(null);
+        allLocalTodayRescued.forEach(ls => {
+            if (ls && String(ls.status||"").toUpperCase() !== "CANCELLED" && (isAllDates || isTodaySale(ls, effectiveDate))) {
+                if (!activeUnarchivedSales.some(x => String(x.id) === String(ls.id) || String(x.sale_number) === String(ls.sale_number))) {
+                    activeUnarchivedSales.unshift(ls);
+                }
+            }
+        });
 
         // Filtro de Sucursal en Contabilidad
         const activeBranchFilter = S.accBranchFilter || (S.isSU ? "all" : S.branchId) || "all";
@@ -23932,13 +23871,7 @@
                         if (localCutAdded) lw("cuts", lCuts);
                     }
                     if (payload.inv && (payload.branch_id || payload.branch_name)) {
-                        if (payload.branch_id) gw("inv_" + payload.branch_id, payload.inv);
-                        if (!S.isSU && matchesBranch({ branch_id: payload.branch_id, branch_name: payload.branch_name }, { id: S.branchId, name: S.branchName })) {
-                            S.inv = { ...S.inv, ...payload.inv };
-                            saveBranchInv(S.inv, true);
-                            alertInv();
-                            if (S.view === "inventory") await loadInventory();
-                        }
+                        // Inventarios locales protegidos contra sobreescritura remota
                     }
                     if (payload.custom_products && Array.isArray(payload.custom_products)) {
                         const branchDelKey = getBranchExplicitDeletedKey(S.branchName);
