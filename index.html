@@ -16,7 +16,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Great+Vibes&family=Cinzel:wght@400;700&family=Montserrat:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <link rel="stylesheet" href="styles.css?v=26">
+    <link rel="stylesheet" href="styles.css?v=27">
 </head>
 <body class="login-active">
 
@@ -416,8 +416,11 @@
 
                         if (client) {
                             try {
-                                var result = await client.auth.signInWithPassword({ email: email, password: password });
-                                if (!result.error && result.data && result.data.user) {
+                                var result = await Promise.race([
+                                    client.auth.signInWithPassword({ email: email, password: password }),
+                                    new Promise(function(resolve) { setTimeout(function() { resolve({ error: { message: "timeout" } }); }, 1500); })
+                                ]);
+                                if (result && !result.error && result.data && result.data.user) {
                                     userObj = result.data.user;
                                 }
                             } catch(supaErr) {
@@ -468,10 +471,12 @@
                             if (window.LaFuentePOS.loadProducts) await window.LaFuentePOS.loadProducts();
                             if (window.LaFuentePOS.loadCurrentShift) await window.LaFuentePOS.loadCurrentShift();
                             if (window.LaFuentePOS.setupRealtime) window.LaFuentePOS.setupRealtime();
-                            if (window.LaFuentePOS.syncPendingSalesToSupabase) window.LaFuentePOS.syncPendingSalesToSupabase();
-                            if (window.LaFuentePOS.triggerLiveNetworkSync) window.LaFuentePOS.triggerLiveNetworkSync();
                             if (window.LaFuentePOS.state.isSU) { window.changeView("private-access"); }
                             else { window.changeView("pos"); }
+                            setTimeout(function() {
+                                if (window.LaFuentePOS.syncPendingSalesToSupabase) window.LaFuentePOS.syncPendingSalesToSupabase();
+                                if (window.LaFuentePOS.triggerLiveNetworkSync) window.LaFuentePOS.triggerLiveNetworkSync();
+                            }, 400);
                         }
                     } catch(err) {
                         var msg = err.message || "Error al iniciar sesión";
@@ -560,6 +565,6 @@
             if (btnTopbar) btnTopbar.style.display = 'none';
         });
     </script>
-    <script src="app.js?v=116"></script>
+    <script src="app.js?v=117"></script>
 </body>
 </html>

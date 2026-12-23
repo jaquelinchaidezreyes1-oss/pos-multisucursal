@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lafuente-pos-v126';
+const CACHE_NAME = 'lafuente-pos-v127';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

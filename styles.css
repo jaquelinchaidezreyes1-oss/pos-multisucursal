@@ -1232,7 +1232,35 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="date"]:focus, 
     #pos-thermal-receipt-container .row { display: flex !important; justify-content: space-between !important; margin: 2px 0 !important; }
 }
 
-/* ── OPTIMIZACIÓN DE RENDIMIENTO Y FLUIDEZ EN POS ── */
+/* ── OPTIMIZACIÓN DE RENDIMIENTO Y FLUIDEZ EN POS (ESPECIAL PARA PCs DE SUCURSAL COMO RESCATE) ── */
 .products-grid { will-change: scroll-position; }
-.product-card, .sale-card { contain: layout style paint; }
-.product-card { transition: transform 0.12s ease, border-color 0.12s ease !important; }
+.product-card {
+    contain: layout style paint;
+    content-visibility: auto;
+    contain-intrinsic-size: 175px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16) !important;
+    transition: transform 0.1s ease, border-color 0.1s ease !important;
+}
+.product-card:hover:not([disabled]) {
+    transform: translateY(-2px) !important;
+    box-shadow: 0 4px 12px rgba(232, 162, 23, 0.25) !important;
+}
+.sale-card {
+    contain: layout style paint;
+    content-visibility: auto;
+    contain-intrinsic-size: 140px;
+}
+/* Desactivar animaciones infinitas a 60fps que consumen CPU/GPU constantemente en equipos de caja */
+.pastel-top-accent,
+.cash-dot,
+.floating-particle {
+    animation: none !important;
+}
+.pay-button::after {
+    display: none !important;
+    animation: none !important;
+}
+body:not(.login-active) .login-ambient-orb,
+body:not(.login-active) .floating-particle {
+    display: none !important;
+}

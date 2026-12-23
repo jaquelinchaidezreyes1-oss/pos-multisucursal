@@ -2989,87 +2989,39 @@
     function saveBranchInv(customInv = null, silentRemote = false) {
         const invToSave = customInv || S.inv;
         const branchKey = getBranchKeyName(S.branchName);
-        const isTag1 = isTagarete1Active();
-        const isTag2 = isTagarete2Active();
-        
-        lw("inv", invToSave);
-        gw("inv_" + branchKey, invToSave);
-        gw("inv_" + (S.branchId || "x"), invToSave);
-        try { localStorage.setItem("lf_inv_" + branchKey, JSON.stringify(invToSave)); } catch(e) {}
+        const serializedInv = JSON.stringify(invToSave);
+        const writtenKeys = new Set();
+        const writeInvKeyOnce = (fullKey) => {
+            if (writtenKeys.has(fullKey)) return;
+            writtenKeys.add(fullKey);
+            _lsReadCache.set(fullKey, invToSave);
+            try { localStorage.setItem(fullKey, serializedInv); } catch(e) {}
+        };
 
-        // Persistencia permanente específica y blindada para las encargadas de Tagarete 1
-        if (isTag1) {
-            try {
-                localStorage.setItem("lf_tagarete_1_inv_permanent", JSON.stringify(invToSave));
-                localStorage.setItem("lf_inv_tagarete_1", JSON.stringify(invToSave));
-                gw("inv_tagarete_1", invToSave);
-                lw("inv_tagarete_1", invToSave);
-            } catch(e) {}
-        }
+        writeInvKeyOnce("lf_inv");
+        writeInvKeyOnce("lf_inv_" + branchKey);
+        writeInvKeyOnce("lf_inv_" + (S.branchId || "x"));
 
-        // Persistencia permanente específica y blindada para las encargadas de Tagarete 2
-        if (isTag2) {
-            try {
-                localStorage.setItem("lf_tagarete_2_inv_permanent", JSON.stringify(invToSave));
-                localStorage.setItem("lf_inv_tagarete_2", JSON.stringify(invToSave));
-                gw("inv_tagarete_2", invToSave);
-                lw("inv_tagarete_2", invToSave);
-            } catch(e) {}
-        }
-
-        // Persistencia permanente específica y blindada para las encargadas de Rescate
-        const isRescateBranch = resolveCanonicalBranch(S.branchName) === "Rescate";
-        if (isRescateBranch) {
-            try {
-                localStorage.setItem("lf_rescate_inv_permanent", JSON.stringify(invToSave));
-                localStorage.setItem("lf_inv_rescate", JSON.stringify(invToSave));
-                gw("inv_rescate", invToSave);
-                lw("inv_rescate", invToSave);
-            } catch(e) {}
-        }
-
-        // Persistencia permanente específica y blindada para las encargadas de Mollotes
-        if (isMollotesActive()) {
-            try {
-                localStorage.setItem("lf_mollotes_inv_permanent", JSON.stringify(invToSave));
-                localStorage.setItem("lf_inv_mollotes", JSON.stringify(invToSave));
-                gw("inv_mollotes", invToSave);
-                lw("inv_mollotes", invToSave);
-            } catch(e) {}
-        }
-
-        // Persistencia permanente específica y blindada para las encargadas de CNOP
-        if (isCnopActive()) {
-            try {
-                localStorage.setItem("lf_cnop_inv_permanent", JSON.stringify(invToSave));
-                localStorage.setItem("lf_inv_cnop", JSON.stringify(invToSave));
-                gw("inv_cnop", invToSave);
-                lw("inv_cnop", invToSave);
-            } catch(e) {}
+        // Persistencia permanente específica y blindada por sucursal (1 sola serialización, sin duplicar escrituras)
+        if (isTagarete1Active()) {
+            writeInvKeyOnce("lf_tagarete_1_inv_permanent");
+            writeInvKeyOnce("lf_inv_tagarete_1");
+        } else if (isTagarete2Active()) {
+            writeInvKeyOnce("lf_tagarete_2_inv_permanent");
+            writeInvKeyOnce("lf_inv_tagarete_2");
+        } else if (resolveCanonicalBranch(S.branchName) === "Rescate") {
+            writeInvKeyOnce("lf_rescate_inv_permanent");
+            writeInvKeyOnce("lf_inv_rescate");
+        } else if (isMollotesActive()) {
+            writeInvKeyOnce("lf_mollotes_inv_permanent");
+            writeInvKeyOnce("lf_inv_mollotes");
+        } else if (isCnopActive()) {
+            writeInvKeyOnce("lf_cnop_inv_permanent");
+            writeInvKeyOnce("lf_inv_cnop");
         }
 
         if (silentRemote) return;
-
-        // Difundir inventario en tiempo real a todos los dispositivos conectados a la misma cuenta/sucursal (incluso sin cuota Supabase)
-        try {
-            CloudBackupRelay.publishInventory(invToSave);
-        } catch(e) {}
-        
-        // Difundir en tiempo real a todas las pantallas activas
-        if (realtimeChannel) {
-            try {
-                realtimeChannel.send({
-                    type: "broadcast",
-                    event: "inventory_updated",
-                    payload: {
-                        branch_id: S.branchId,
-                        branch_name: S.branchName,
-                        branch_key: branchKey,
-                        inv: invToSave
-                    }
-                });
-            } catch(e) {}
-        }
+        // Nota: no difundimos ni sobreescribimos inventarios remotamente para proteger existencias y acelerar cada cobro.
     }
 
     function initInv() { 
@@ -3583,8 +3535,15 @@
     function alertInv() {
         const banner = document.getElementById("inventory-alert-banner");
         if (!banner) return;
-        const out = S.products.filter(p => !p.is_supply && getStock(p.product_id) === 0);
-        const low = S.products.filter(p => !p.is_supply && getStock(p.product_id) > 0 && getStock(p.product_id) <= STOCK_LOW);
+        const out = [];
+        const low = [];
+        for (let i = 0; i < S.products.length; i++) {
+            const p = S.products[i];
+            if (!p || p.is_supply) continue;
+            const stk = getStock(p.product_id);
+            if (stk === 0) out.push(p);
+            else if (stk > 0 && stk <= STOCK_LOW) low.push(p);
+        }
         const txt = document.getElementById("inventory-alert-text");
         if (out.length > 0 && out.length <= 8) {
             banner.style.display = "flex";
@@ -4241,8 +4200,19 @@
             }
         });
 
-        // 4. Recuperación automática de todos los productos personalizados agregados por Tagarete 2 y demás sucursales en sus ventas históricas
+        // 4. Recuperación rápida O(1) de productos personalizados agregados en ventas históricas (sin bucle cuadrático)
         try {
+            const existingByName = new Map();
+            const registerNameInIndex = (prod) => {
+                if (!prod || !prod.product_name) return;
+                const nm = String(prod.product_name).trim().toLowerCase();
+                if (!nm) return;
+                let list = existingByName.get(nm);
+                if (!list) { list = []; existingByName.set(nm, list); }
+                list.push(prod);
+            };
+            combinedMap.forEach(registerNameInIndex);
+
             const historicalSalesToScan = [
                 ...(typeof BASE_ACTIVE_SALES !== "undefined" && Array.isArray(BASE_ACTIVE_SALES) ? BASE_ACTIVE_SALES : []),
                 ...(_sessionSales || []),
@@ -4257,10 +4227,8 @@
                     const pid = String(it.product_id);
                     const normName = String(it.product_name).trim().toLowerCase();
                     if (explicitDelSet.has(pid) || explicitDelNamesSet.has(normName) || combinedMap.has(pid)) return;
-                    const alreadyHasSameNameInBranch = Array.from(combinedMap.values()).some(existingP => {
-                        if (String(existingP.product_name || "").trim().toLowerCase() !== normName) return false;
-                        return isProductAllowedInBranch(existingP, saleBranch);
-                    });
+                    const sameNameList = existingByName.get(normName);
+                    const alreadyHasSameNameInBranch = !!(sameNameList && sameNameList.some(existingP => isProductAllowedInBranch(existingP, saleBranch)));
                     if (alreadyHasSameNameInBranch) return;
 
                     let cat = "helados";
@@ -4269,7 +4237,7 @@
                     else if (normName.includes("tosti") || normName.includes("nacho") || normName.includes("cheto") || normName.includes("dorito") || normName.includes("escamocha") || normName.includes("fresa") || normName.includes("papa") || normName.includes("sabrita") || normName.includes("chechi")) cat = "preparados";
                     else if (normName.includes("mordisco") || normName.includes("chocobanana") || normName.includes("helado") || normName.includes("cono") || normName.includes("vaso") || normName.includes("trol")) cat = "helados";
 
-                    combinedMap.set(pid, {
+                    const recoveredProd = {
                         product_id: pid,
                         product_code: "LF-" + pid.slice(-4).toUpperCase(),
                         product_name: it.product_name,
@@ -4280,7 +4248,9 @@
                         initial_stock: 80,
                         is_supply: false,
                         units_per_package: 1
-                    });
+                    };
+                    combinedMap.set(pid, recoveredProd);
+                    registerNameInIndex(recoveredProd);
                 });
             });
         } catch(e) {}
@@ -5629,7 +5599,7 @@
         const isDesechables = (S.cat === "desechables");
         const cacheKey = `${S.branchName}|${S.branchId}|${isDesechables ? "1" : "0"}|${S.products.length}`;
         const nowMs = Date.now();
-        if (_filteredBranchCache.key === cacheKey && (nowMs - _filteredBranchCache.ts < 30000) && _filteredBranchCache.list.length) {
+        if (_filteredBranchCache.key === cacheKey && (nowMs - _filteredBranchCache.ts < 300000) && _filteredBranchCache.list.length) {
             let pFast = _filteredBranchCache.list;
             if (S.cat !== "all") {
                 pFast = pFast.filter(x => String(x.category || "").toLowerCase() === S.cat);
@@ -6625,21 +6595,36 @@
             }
         }
 
-        // Sincronización universal e infalible: todo producto visible en p debe residir en S.products
+        // Sincronización universal O(1) con Map e índice rápido S._productById para addToCart instantáneo
+        const pidToIdx = new Map();
+        const prodIndex = new Map();
+        for (let i = 0; i < S.products.length; i++) {
+            const x = S.products[i];
+            if (!x) continue;
+            const xid = String(x.product_id || x.id || "").toLowerCase();
+            if (xid) {
+                pidToIdx.set(xid, i);
+                prodIndex.set(xid, x);
+            }
+        }
         p.forEach(prod => {
             if (!prod) return;
-            const pid = String(prod.product_id || prod.id || "");
-            if (!pid) return;
-            const existingIdx = S.products.findIndex(x => String(x.product_id || x.id || "").toLowerCase() === pid.toLowerCase());
-            if (existingIdx >= 0) {
+            const pidLow = String(prod.product_id || prod.id || "").toLowerCase();
+            if (!pidLow) return;
+            const existingIdx = pidToIdx.get(pidLow);
+            if (existingIdx !== undefined) {
                 S.products[existingIdx] = prod;
             } else {
+                pidToIdx.set(pidLow, S.products.length);
                 S.products.push(prod);
             }
+            prodIndex.set(pidLow, prod);
         });
+        S._productById = prodIndex;
 
-        // Guardar catálogo normalizado en caché rápida para que cambiar de categoría o buscar sea instantáneo (<1ms)
-        _filteredBranchCache = { key: cacheKey, ts: Date.now(), list: p.slice() };
+        // Guardar catálogo normalizado con la llave final ya actualizada (corrige cache-miss en Rescate y demás sucursales)
+        const finalCacheKey = `${S.branchName}|${S.branchId}|${isDesechables ? "1" : "0"}|${S.products.length}`;
+        _filteredBranchCache = { key: finalCacheKey, ts: Date.now(), list: p.slice() };
 
         if (S.cat !== "all") {
             p = p.filter(x => String(x.category || "").toLowerCase() === S.cat);
@@ -6753,7 +6738,7 @@
                 data-composite="${p.is_composite ? '1' : '0'}"
                 style="cursor:pointer;-webkit-tap-highlight-color:transparent">
                 <div class="product-image" style="pointer-events:none">${p.image_url
-                    ? `<img src="${esc(p.image_url)}" alt="${esc(pname)}" style="pointer-events:none">`
+                    ? `<img src="${esc(p.image_url)}" alt="${esc(pname)}" loading="lazy" decoding="async" style="pointer-events:none">`
                     : '<div class="product-placeholder" style="pointer-events:none">🍦</div>'}</div>
                 <div class="product-info" style="pointer-events:none">
                     <small style="pointer-events:none">${esc(pcode)} • ${esc(pcat)}</small>
@@ -6795,11 +6780,14 @@
 
         const pidStr = String(pid || "").trim().toLowerCase();
 
-        // 1. Buscar en S.products (por product_id o id, case-insensitive)
-        let p = S.products.find(x => {
-            const xid = String(x.product_id || x.id || "").trim().toLowerCase();
-            return xid && xid === pidStr;
-        });
+        // 1. Búsqueda instantánea O(1) en índice en memoria S._productById (y fallback a S.products)
+        let p = (S._productById && pidStr) ? S._productById.get(pidStr) : null;
+        if (!p) {
+            p = S.products.find(x => {
+                const xid = String(x.product_id || x.id || "").trim().toLowerCase();
+                return xid && xid === pidStr;
+            });
+        }
 
         // 2. Si no está en S.products, buscar en filtered() actualmente visible en pantalla
         if (!p && typeof filtered === "function") {
