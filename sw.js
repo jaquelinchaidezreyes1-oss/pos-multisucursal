@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lafuente-pos-v130';
+const CACHE_NAME = 'lafuente-pos-v131';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -30,6 +30,7 @@ self.addEventListener('fetch', event => {
   const url = event.request.url || '';
   if (
     event.request.method !== 'GET' ||
+    url.includes('/api/') ||
     url.includes('supabase.co') ||
     url.includes('ntfy.') ||
     url.includes('googleapis') ||

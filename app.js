@@ -1153,12 +1153,15 @@
     }
     cleanCalzadaGhostSales();
 
-    /* ── NUBE DE RESPALDO AUTOMÁTICA GRATUITA (PUENTE SECUNDARIO EN VIVO + HISTÓRICO POR DÍA SIN LÍMITE DE CUOTA SUPABASE) ── */
+    /* ── NUBE DE RESPALDO AUTOMÁTICA GRATUITA (DOBLE SERVIDOR AUTOMÁTICO: ntfy.envs.net + RESPALDO PROPIO EN VERCEL /api/relay) ── */
     const CloudBackupRelay = (() => {
         const RELAY_MIRRORS = [
             "https://ntfy.envs.net"
         ];
         const RELAY_BASE = RELAY_MIRRORS[0];
+        const VERCEL_RELAY_URL = (typeof location !== "undefined" && location.origin && location.origin.includes("vercel.app"))
+            ? (location.origin + "/api/relay")
+            : "https://pos-multisucursal.vercel.app/api/relay";
         const TOPIC_PREFIX = "lf_pos_cloud_day_v99_";
         const LIVE_MESH_TOPIC = "lf_pos_cloud_mesh_v99";
         let _dayEventSources = [];
@@ -1171,17 +1174,21 @@
         let _branchAutoPollTimer = null;
         let _branchPollTickCount = 0;
         let _relayCooldownUntil = 0;
+        let _backupCooldownUntil = 0;
         let _sseCooldownUntil = 0;
 
-        async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
-            if (Date.now() < _relayCooldownUntil) return null;
+        async function fetchWithTimeout(url, options = {}, timeoutMs = 3500, isBackup = false) {
+            const cdUntil = isBackup ? _backupCooldownUntil : _relayCooldownUntil;
+            if (Date.now() < cdUntil) return null;
             const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
             const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch(e) {} }, timeoutMs) : null;
             try {
                 const res = await fetch(url, ctrl ? { ...options, signal: ctrl.signal } : options);
                 if (res && res.status === 429) {
                     const retryAfter = parseInt(res.headers?.get("Retry-After") || "30", 10);
-                    _relayCooldownUntil = Date.now() + Math.max(15000, (isNaN(retryAfter) ? 30 : retryAfter) * 1000);
+                    const nextCd = Date.now() + Math.max(15000, (isNaN(retryAfter) ? 30 : retryAfter) * 1000);
+                    if (isBackup) _backupCooldownUntil = nextCd;
+                    else _relayCooldownUntil = nextCd;
                 }
                 return res;
             } catch(e) {
@@ -1320,27 +1327,30 @@
         }
 
         async function postToTopic(topic, obj) {
-            if (Date.now() < _relayCooldownUntil) return false;
             const body = JSON.stringify(obj);
-            let anyOk = false;
-            for (let m = 0; m < RELAY_MIRRORS.length; m++) {
-                const baseUrl = RELAY_MIRRORS[m];
+            // 1. Intentar servidor principal (ntfy.envs.net — 17,280 mensajes/día)
+            if (Date.now() >= _relayCooldownUntil) {
                 for (let attempt = 0; attempt < 2; attempt++) {
                     if (Date.now() < _relayCooldownUntil) break;
-                    const res = await fetchWithTimeout(`${baseUrl}/${topic}`, {
+                    const res = await fetchWithTimeout(`${RELAY_MIRRORS[0]}/${topic}`, {
                         method: "POST",
                         headers: { "Content-Type": "text/plain;charset=UTF-8" },
                         body
-                    }, 7000);
-                    if (res && res.ok) {
-                        anyOk = true;
-                        break;
-                    }
-                    if (attempt === 0) await new Promise(r => setTimeout(r, 1200));
+                    }, 6000, false);
+                    if (res && res.ok) return true;
+                    if (attempt === 0) await new Promise(r => setTimeout(r, 800));
                 }
-                if (anyOk) break;
             }
-            return anyOk;
+            // 2. Respaldo automático inmediato vía tu propio servidor Vercel (/api/relay -> ntfy.sh sin bloqueo Origin)
+            if (Date.now() >= _backupCooldownUntil) {
+                const resBk = await fetchWithTimeout(`${VERCEL_RELAY_URL}?topic=${encodeURIComponent(topic)}`, {
+                    method: "POST",
+                    headers: { "Content-Type": "text/plain;charset=UTF-8" },
+                    body
+                }, 7000, true);
+                if (resBk && resBk.ok) return true;
+            }
+            return false;
         }
 
         function markRelaySynced(ids) {
@@ -1923,18 +1933,26 @@
                         ...ALL_BRANCH_SLUGS.map(slug => `${TOPIC_PREFIX}${slug}_${dk}`),
                         ...(dk === toDateKey() ? [LIVE_MESH_TOPIC] : [])
                     ];
-                // Consultar TODOS los canales en UNA SOLA petición multi-canal de ntfy.sh (9x menos tráfico, cero HTTP 429)
+                // Consultar TODOS los canales en 1 petición multi-canal (principal + respaldo automático en Vercel)
                 const combinedTopics = topicsToPoll.join(",");
-                for (let m = 0; m < RELAY_MIRRORS.length; m++) {
-                    if (Date.now() < _relayCooldownUntil) break;
-                    const baseUrl = RELAY_MIRRORS[m];
+                let primaryOk = false;
+                if (Date.now() >= _relayCooldownUntil) {
                     try {
-                        const res = await fetchWithTimeout(`${baseUrl}/${combinedTopics}/json?poll=1&since=all&_t=${Date.now()}`, { cache: "no-store" }, 4500);
+                        const res = await fetchWithTimeout(`${RELAY_MIRRORS[0]}/${combinedTopics}/json?poll=1&since=all&_t=${Date.now()}`, { cache: "no-store" }, 5000, false);
                         if (res && res.ok) {
+                            primaryOk = true;
                             await parseLines(await res.text());
-                            break;
                         }
                     } catch(e) {}
+                }
+                // Consultar respaldo Vercel (/api/relay) automáticamente si falló el principal o si es Superusuario revisando el día de hoy
+                if ((!primaryOk || (S.isSU && dk === toDateKey())) && Date.now() >= _backupCooldownUntil) {
+                    try {
+                        const resBk = await fetchWithTimeout(`${VERCEL_RELAY_URL}?topic=${encodeURIComponent(combinedTopics)}&since=all&_t=${Date.now()}`, { cache: "no-store" }, 5500, true);
+                        if (resBk && resBk.ok) {
+                            await parseLines(await resBk.text());
+                        }
+                    } catch(eBk) {}
                 }
                 return true;
             } catch(e) {
@@ -1957,8 +1975,13 @@
 
         async function pollTopicLines(baseUrl, topicName, sinceParam, onPayload) {
             try {
-                if (Date.now() < _relayCooldownUntil) return false;
-                const r = await fetchWithTimeout(`${baseUrl}/${topicName}/json?poll=1&since=${sinceParam}&_t=${Date.now()}`, { cache: "no-store" }, 3500);
+                let r = null;
+                if (Date.now() >= _relayCooldownUntil) {
+                    r = await fetchWithTimeout(`${baseUrl}/${topicName}/json?poll=1&since=${sinceParam}&_t=${Date.now()}`, { cache: "no-store" }, 4000, false);
+                }
+                if ((!r || !r.ok) && Date.now() >= _backupCooldownUntil) {
+                    r = await fetchWithTimeout(`${VERCEL_RELAY_URL}?topic=${encodeURIComponent(topicName)}&since=${sinceParam}&_t=${Date.now()}`, { cache: "no-store" }, 4500, true);
+                }
                 if (!r || !r.ok) return false;
                 const txt = await r.text();
                 if (!txt || !txt.trim()) return true;
@@ -2114,6 +2137,7 @@
 
         function clearCooldown() {
             _relayCooldownUntil = 0;
+            _backupCooldownUntil = 0;
             _sseCooldownUntil = 0;
         }
 
