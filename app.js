@@ -1171,6 +1171,7 @@
         let _branchAutoPollTimer = null;
         let _branchPollTickCount = 0;
         let _relayCooldownUntil = 0;
+        let _sseCooldownUntil = 0;
 
         async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
             if (Date.now() < _relayCooldownUntil) return null;
@@ -1344,9 +1345,9 @@
 
         function markRelaySynced(ids) {
             if (!ids || !ids.length) return;
-            const set = new Set(gr("relay_synced_ids_v99", []));
+            const set = new Set(gr("relay_synced_ids_v119", []));
             ids.forEach(id => { if (id) set.add(String(id)); });
-            gw("relay_synced_ids_v99", Array.from(set).slice(-1500));
+            gw("relay_synced_ids_v119", Array.from(set).slice(-1500));
         }
 
         const DEVICE_ID = "dev_" + Date.now().toString(36) + "_" + Math.random().toString(36).substring(2, 7);
@@ -1488,12 +1489,12 @@
 
         async function requestBranchSync(force = false, targetDateReq = null) {
             const nowMs = Date.now();
-            if (!force && (nowMs - _lastReqSyncSent < 6000)) return;
+            if (!force && (nowMs - _lastReqSyncSent < 6000)) return true;
             _lastReqSyncSent = nowMs;
             const cb = (!S.isSU ? resolveCanonicalBranch(S.user?.email) : "") || resolveCanonicalBranch(S.branchName) || S.branchName || "";
             const dKey = (targetDateReq && /^\d{4}-\d{2}-\d{2}$/.test(String(targetDateReq).slice(0, 10))) ? String(targetDateReq).slice(0, 10) : toDateKey();
             const reqId = "req_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
-            await postToTopic(LIVE_MESH_TOPIC, {
+            return await postToTopic(LIVE_MESH_TOPIC, {
                 t: "req_sync",
                 rid: reqId,
                 d: dKey,
@@ -1761,7 +1762,7 @@
             try {
                 const todayKey = toDateKey();
                 const requestedKey = (targetDateReq && /^\d{4}-\d{2}-\d{2}$/.test(String(targetDateReq).slice(0, 10))) ? String(targetDateReq).slice(0, 10) : todayKey;
-                const relaySynced = new Set(gr("relay_synced_ids_v99", []));
+                const relaySynced = new Set(gr("relay_synced_ids_v119", []));
                 const allLocalSales = lr("pending_sync_sales", [])
                     .concat(lr("sales", []))
                     .concat(lr("cnop_sales", []))
@@ -2044,10 +2045,11 @@
                 es.onerror = () => {
                     try { es.close(); } catch(e) {}
                     _dayEventSources = [];
-                    _relayCooldownUntil = Math.max(_relayCooldownUntil, Date.now() + 45000);
+                    // Nunca bloquear POST/GET por un corte del canal SSE; solo pausar reconexión SSE 30s
+                    _sseCooldownUntil = Math.max(_sseCooldownUntil, Date.now() + 30000);
                 };
             };
-            if (Date.now() >= _relayCooldownUntil) {
+            if (Date.now() >= _sseCooldownUntil) {
                 try {
                     const esAll = new EventSource(`${RELAY_MIRRORS[0]}/${combinedSseTopic}/sse`);
                     esAll.onmessage = handleUnifiedEvent;
@@ -2069,7 +2071,7 @@
                         return;
                     }
                     // Reconectar automáticamente el stream SSE si se cerró por un corte momentáneo de Wi-Fi
-                    if (!_dayEventSources.length) {
+                    if (!_dayEventSources.length && Date.now() >= _sseCooldownUntil) {
                         try {
                             const esRe = new EventSource(`${RELAY_MIRRORS[0]}/${combinedSseTopic}/sse`);
                             esRe.onmessage = handleUnifiedEvent;
@@ -2112,6 +2114,7 @@
 
         function clearCooldown() {
             _relayCooldownUntil = 0;
+            _sseCooldownUntil = 0;
         }
 
         function ingestExternalSale(rawSale, isLiveEvent = true) {
@@ -2375,23 +2378,51 @@
 
     function toastPaymentMethod(total) {
         return new Promise(resolve => {
+            const safeTotal = Number(total || 0);
             const overlay = document.createElement("div");
-            overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:999998;display:flex;align-items:center;justify-content:center;padding:16px;backdrop-filter:blur(3px);";
+            overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:999998;display:flex;align-items:center;justify-content:center;padding:14px;backdrop-filter:blur(3px);";
             overlay.innerHTML = `
-                <div style="background:#fffef9;border:2px solid var(--gold-500);border-radius:22px;padding:28px 24px;max-width:440px;width:100%;box-shadow:0 24px 70px rgba(0,0,0,.35);text-align:center;">
-                    <div style="font-size:40px;margin-bottom:8px">💳 💵</div>
-                    <h3 style="color:var(--wine-900);margin:0 0 6px;font-size:20px;font-weight:900">Método de Pago</h3>
-                    <p style="font-size:13px;color:var(--text-muted);margin:0 0 16px;font-weight:700">Total a cobrar: <strong style="font-size:22px;color:var(--wine-800);display:block;margin-top:4px">${money(total)}</strong></p>
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+                <div style="background:#fffef9;border:2px solid var(--gold-500);border-radius:22px;padding:22px 20px;max-width:440px;width:100%;max-height:94vh;overflow-y:auto;box-shadow:0 24px 70px rgba(0,0,0,.35);text-align:center;box-sizing:border-box;">
+                    <div style="font-size:32px;margin-bottom:4px">💳 💵</div>
+                    <h3 style="color:var(--wine-900);margin:0 0 4px;font-size:19px;font-weight:900">Cobrar Venta</h3>
+                    <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 14px;font-weight:700">
+                        Total a cobrar:
+                        <strong style="font-size:26px;color:var(--wine-800);display:block;margin-top:2px;letter-spacing:-0.5px">${money(safeTotal)}</strong>
+                    </p>
+
+                    <!-- CALCULADORA DE CAMBIO EN EFECTIVO (OPCIONAL E INSTANTÁNEA) -->
+                    <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:14px;padding:12px;margin-bottom:14px;text-align:left;">
+                        <label for="pay-cash-received" style="display:block;font-size:11.5px;font-weight:900;color:#334155;margin-bottom:6px">
+                            💵 ¿Con cuánto paga el cliente? <span style="font-weight:600;color:#64748b">(para calcular cambio)</span>
+                        </label>
+                        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
+                            <span style="font-size:18px;font-weight:900;color:#15803d">$</span>
+                            <input id="pay-cash-received" type="number" inputmode="decimal" min="0" step="0.5" placeholder="Ej. 500"
+                                style="flex:1;padding:10px 12px;border:2px solid #94a3b8;border-radius:10px;font-size:18px;font-weight:900;color:#0f172a;background:#fff;box-sizing:border-box;width:100%;outline:none;">
+                            <button id="pay-cash-clear" type="button" title="Limpiar monto"
+                                style="padding:10px 12px;border-radius:10px;border:1.5px solid #cbd5e1;background:#fff;color:#64748b;font-weight:900;font-size:13px;cursor:pointer">✕</button>
+                        </div>
+                        <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:5px;margin-bottom:8px">
+                            <button type="button" class="btn-quick-bill" data-amt="${safeTotal}" style="padding:6px 2px;border-radius:8px;border:1.5px solid #86efac;background:#f0fdf4;color:#15803d;font-weight:900;font-size:10.5px;cursor:pointer">Exacto</button>
+                            <button type="button" class="btn-quick-bill" data-amt="50" style="padding:6px 2px;border-radius:8px;border:1.5px solid #cbd5e1;background:#fff;color:#1e293b;font-weight:900;font-size:11px;cursor:pointer">$50</button>
+                            <button type="button" class="btn-quick-bill" data-amt="100" style="padding:6px 2px;border-radius:8px;border:1.5px solid #cbd5e1;background:#fff;color:#1e293b;font-weight:900;font-size:11px;cursor:pointer">$100</button>
+                            <button type="button" class="btn-quick-bill" data-amt="200" style="padding:6px 2px;border-radius:8px;border:1.5px solid #cbd5e1;background:#fff;color:#1e293b;font-weight:900;font-size:11px;cursor:pointer">$200</button>
+                            <button type="button" class="btn-quick-bill" data-amt="500" style="padding:6px 2px;border-radius:8px;border:1.5px solid #cbd5e1;background:#fff;color:#1e293b;font-weight:900;font-size:11px;cursor:pointer">$500</button>
+                            <button type="button" class="btn-quick-bill" data-amt="1000" style="padding:6px 2px;border-radius:8px;border:1.5px solid #cbd5e1;background:#fff;color:#1e293b;font-weight:900;font-size:10.5px;cursor:pointer">$1000</button>
+                        </div>
+                        <div id="pay-change-display" style="display:none;padding:10px 12px;border-radius:10px;text-align:center;font-weight:900;"></div>
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
                         <button id="pay-cash-btn" type="button"
-                            style="padding:16px 12px;border-radius:14px;border:2px solid #86efac;background:linear-gradient(145deg,#f0fdf4,#dcfce7);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:6px;transition:transform .15s ease;">
-                            <span style="font-size:32px">💵</span>
+                            style="padding:14px 10px;border-radius:14px;border:2px solid #86efac;background:linear-gradient(145deg,#f0fdf4,#dcfce7);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;">
+                            <span style="font-size:28px">💵</span>
                             <strong style="color:#15803d;font-size:14px;font-weight:900">EFECTIVO</strong>
                             <small style="color:#166534;font-size:10.5px;font-weight:700">Dinero en caja física</small>
                         </button>
                         <button id="pay-card-btn" type="button"
-                            style="padding:16px 12px;border-radius:14px;border:2px solid #93c5fd;background:linear-gradient(145deg,#eff6ff,#dbeafe);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:6px;transition:transform .15s ease;">
-                            <span style="font-size:32px">💳</span>
+                            style="padding:14px 10px;border-radius:14px;border:2px solid #93c5fd;background:linear-gradient(145deg,#eff6ff,#dbeafe);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;">
+                            <span style="font-size:28px">💳</span>
                             <strong style="color:#1d4ed8;font-size:14px;font-weight:900">TARJETA</strong>
                             <small style="color:#1e40af;font-size:10.5px;font-weight:700">Terminal / Bancario</small>
                         </button>
@@ -2402,8 +2433,55 @@
                 </div>`;
             document.body.appendChild(overlay);
 
-            overlay.querySelector("#pay-cash-btn").onclick = () => { overlay.remove(); resolve("cash"); };
-            overlay.querySelector("#pay-card-btn").onclick = () => { overlay.remove(); resolve("card"); };
+            const receivedInp = overlay.querySelector("#pay-cash-received");
+            const changeBox = overlay.querySelector("#pay-change-display");
+
+            const updateChangeUI = () => {
+                const rawVal = (receivedInp.value || "").trim();
+                const paid = parseFloat(rawVal);
+                if (!rawVal || isNaN(paid) || paid <= 0) {
+                    changeBox.style.display = "none";
+                    return;
+                }
+                const diff = Math.round((paid - safeTotal) * 100) / 100;
+                changeBox.style.display = "block";
+                if (diff >= 0) {
+                    changeBox.style.background = "#dcfce7";
+                    changeBox.style.border = "2px solid #22c55e";
+                    changeBox.style.color = "#14532d";
+                    changeBox.innerHTML = `<div style="font-size:11px;letter-spacing:0.5px;color:#166534">💰 CAMBIO A ENTREGAR</div><div style="font-size:24px;margin-top:2px">${money(diff)}</div>`;
+                } else {
+                    changeBox.style.background = "#fef3c7";
+                    changeBox.style.border = "2px solid #f59e0b";
+                    changeBox.style.color = "#92400e";
+                    changeBox.innerHTML = `<div style="font-size:12px">⚠️ Faltan <strong>${money(Math.abs(diff))}</strong> para completar el cobro</div>`;
+                }
+            };
+
+            receivedInp.addEventListener("input", updateChangeUI);
+            overlay.querySelector("#pay-cash-clear").onclick = () => {
+                receivedInp.value = "";
+                updateChangeUI();
+                receivedInp.focus();
+            };
+            overlay.querySelectorAll(".btn-quick-bill").forEach(btn => {
+                btn.onclick = () => {
+                    receivedInp.value = btn.dataset.amt;
+                    updateChangeUI();
+                };
+            });
+
+            overlay.querySelector("#pay-cash-btn").onclick = () => {
+                const paid = parseFloat((receivedInp.value || "").trim());
+                const amountPaid = (!isNaN(paid) && paid > 0) ? paid : 0;
+                const changeGiven = (amountPaid >= safeTotal && amountPaid > 0) ? (Math.round((amountPaid - safeTotal) * 100) / 100) : 0;
+                overlay.remove();
+                resolve({ method: "cash", amountPaid, changeGiven });
+            };
+            overlay.querySelector("#pay-card-btn").onclick = () => {
+                overlay.remove();
+                resolve({ method: "card", amountPaid: safeTotal, changeGiven: 0 });
+            };
             overlay.querySelector("#pay-cancel-btn").onclick = () => { overlay.remove(); resolve(null); };
         });
     }
@@ -7138,9 +7216,12 @@
         try {
             const total = S.cart.reduce((s,i) => s + (i.price * i.quantity), 0);
 
-            // Selección de método de pago interactiva (Efectivo vs Tarjeta)
-            const payMethod = await toastPaymentMethod(total);
-            if (!payMethod) return;
+            // Selección de método de pago interactiva (Efectivo con calculadora de cambio vs Tarjeta)
+            const payResult = await toastPaymentMethod(total);
+            if (!payResult) return;
+            const payMethod = typeof payResult === "string" ? payResult : payResult.method;
+            const amountPaid = (typeof payResult === "object" && payResult.amountPaid > 0) ? Number(payResult.amountPaid) : 0;
+            const changeGiven = (typeof payResult === "object" && payResult.changeGiven > 0) ? Number(payResult.changeGiven) : 0;
 
         const cashierEmail = S.user?.email || "";
         const cashierName = S.profile?.full_name || cashierEmail || "Encargada";
@@ -7167,6 +7248,8 @@
             user_email: cashierEmail,
             total: total,
             payment_method: payMethod,
+            amount_paid: amountPaid,
+            change_given: changeGiven,
             status: "COMPLETADA",
             items: S.cart.map(i => ({product_id: i.product_id, product_name: i.product_name, quantity: i.quantity, price: i.price, subtotal: i.price*i.quantity})),
             created_at: now(),
@@ -7468,6 +7551,10 @@
         parts.push(encoder.encode("--------------------------------\r\n"));
         parts.push(boldOn, encoder.encode("TOTAL: " + money(s.total).padStart(width - 7, " ") + "\r\n"), boldOff);
         parts.push(encoder.encode("PAGO:  " + (isCard ? "TARJETA" : "EFECTIVO").padStart(width - 7, " ") + "\r\n"));
+        if (!isCard && Number(s.amount_paid || 0) > 0) {
+            parts.push(encoder.encode("RECIB: " + money(s.amount_paid).padStart(width - 7, " ") + "\r\n"));
+            parts.push(boldOn, encoder.encode("CAMBIO:" + money(s.change_given || 0).padStart(width - 7, " ") + "\r\n"), boldOff);
+        }
         parts.push(encoder.encode("================================\r\n"));
         parts.push(centerCmd, boldOn, encoder.encode(cleanEscPosText("¡GRACIAS POR SU COMPRA!\r\n")), boldOff);
         parts.push(encoder.encode(cleanEscPosText("Conserve este ticket\r\n")));
@@ -7929,6 +8016,15 @@
                 <span>MÉTODO DE PAGO:</span>
                 <span>${isCard ? "💳 TARJETA" : "💵 EFECTIVO"}</span>
             </div>
+            ${(!isCard && Number(sale.amount_paid || 0) > 0) ? `
+            <div style="display:flex; justify-content:space-between; font-size:11px; margin-top:2px;">
+                <span>RECIBIDO:</span>
+                <span>${money(sale.amount_paid)}</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:bold; margin-top:2px;">
+                <span>CAMBIO:</span>
+                <span>${money(sale.change_given || 0)}</span>
+            </div>` : ""}
             <div class="double-divider"></div>
             <div class="center bold" style="font-size:12px; margin-top:4px;">¡GRACIAS POR SU COMPRA!</div>
             <div class="center" style="font-size:10px;">Conserve este ticket para cualquier aclaración</div>
@@ -19005,7 +19101,7 @@
             if (!S.isSU) {
                 await CloudBackupRelay.syncLocalDayRecords(true, dTarget);
             }
-            await CloudBackupRelay.requestBranchSync(true, dTarget);
+            const reqOk = await CloudBackupRelay.requestBranchSync(true, dTarget);
 
             // 2.1 Si Supabase Realtime está disponible, pedir también sync_response en vivo
             if (realtimeChannel && !window._supabaseRestricted) {
@@ -19018,12 +19114,27 @@
                 } catch(e) {}
             }
 
-            // 3. Esperar 1.8s a que las tablets activas empujen cualquier venta nueva y hacer UNA SOLA extracción multi-canal
-            await new Promise(r => setTimeout(r, 1800));
+            // 3. Esperar 2.2s a que las tablets activas empujen cualquier venta nueva y hacer extracción multi-canal
+            await new Promise(r => setTimeout(r, 2200));
             const startFetch = (targetDateStr === "all") ? shiftDateKeyByDays(todayStr, -2) : dTarget;
             await fetchCloudRecordsForDateRange(startFetch, todayStr, true);
             _fetchedCloudDateRanges.set(`${dTarget}_${dTarget}`, Date.now());
             _fetchedCloudDateRanges.set(`${todayStr}_${todayStr}`, Date.now());
+
+            // 3.1 Segundo barrido silencioso 2.5s después para atrapar sucursales con Wi-Fi lento
+            if (S.isSU) {
+                setTimeout(async () => {
+                    try {
+                        await fetchCloudRecordsForDateRange(startFetch, todayStr, true);
+                        _cachedConsolidatedSales = null;
+                        _cachedConsolidatedCuts = null;
+                        safeSilentRefresh(true);
+                    } catch(e2) {}
+                }, 2500);
+            }
+            if (!reqOk) {
+                console.warn("CloudBackupRelay requestBranchSync returned false");
+            }
         } catch(e) {}
 
         _cachedConsolidatedSales = null;

@@ -520,9 +520,18 @@
             window.addEventListener('load', function() {
                 navigator.serviceWorker.register('./sw.js').then(function(reg) {
                     console.log('Service Worker registrado.');
+                    if (reg && reg.update) reg.update().catch(function(){});
                 }).catch(function(err) {
                     console.log('Error registrando Service Worker:', err);
                 });
+            });
+            var _swReloadedOnce = false;
+            navigator.serviceWorker.addEventListener('controllerchange', function() {
+                // Solo recargar automáticamente en Superusuarios (jamás interrumpir a encargadas cobrando en POS)
+                if (!_swReloadedOnce && window.LaFuentePOS && window.LaFuentePOS.state && window.LaFuentePOS.state.isSU) {
+                    _swReloadedOnce = true;
+                    window.location.reload();
+                }
             });
         }
 
@@ -565,6 +574,6 @@
             if (btnTopbar) btnTopbar.style.display = 'none';
         });
     </script>
-    <script src="app.js?v=118"></script>
+    <script src="app.js?v=119"></script>
 </body>
 </html>
