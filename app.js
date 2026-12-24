@@ -1321,20 +1321,23 @@
         async function postToTopic(topic, obj) {
             if (Date.now() < _relayCooldownUntil) return false;
             const body = JSON.stringify(obj);
-            const useKeepalive = body.length < 56000;
             let anyOk = false;
             for (let m = 0; m < RELAY_MIRRORS.length; m++) {
                 const baseUrl = RELAY_MIRRORS[m];
-                const res = await fetchWithTimeout(`${baseUrl}/${topic}`, {
-                    method: "POST",
-                    headers: { "Content-Type": "text/plain;charset=UTF-8" },
-                    body,
-                    keepalive: useKeepalive
-                }, 3500);
-                if (res && res.ok) {
-                    anyOk = true;
-                    break;
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    if (Date.now() < _relayCooldownUntil) break;
+                    const res = await fetchWithTimeout(`${baseUrl}/${topic}`, {
+                        method: "POST",
+                        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+                        body
+                    }, 7000);
+                    if (res && res.ok) {
+                        anyOk = true;
+                        break;
+                    }
+                    if (attempt === 0) await new Promise(r => setTimeout(r, 1200));
                 }
+                if (anyOk) break;
             }
             return anyOk;
         }
@@ -1789,12 +1792,23 @@
                     toUploadSalesByTopic.get(tKey).list.push(ps);
                 });
 
-                // Enviar en lotes eficientes de hasta 12 ventas en 1 solo POST al canal exclusivo de la sucursal (evita 429)
+                // Enviar en lotes compactos (< 3200 bytes por POST) para quedar siempre en mensaje directo de ntfy.sh (nunca como adjunto >4KB)
                 const allDayBatches = [];
                 for (const { dk, bSlug, list } of toUploadSalesByTopic.values()) {
-                    for (let i = 0; i < list.length; i += 12) {
-                        allDayBatches.push({ dk, bSlug, chunk: list.slice(i, i + 12) });
+                    let curChunk = [];
+                    let curBytes = 40;
+                    for (let i = 0; i < list.length; i++) {
+                        const item = list[i];
+                        const itemBytes = JSON.stringify(item).length + 2;
+                        if (curChunk.length > 0 && (curBytes + itemBytes > 3200 || curChunk.length >= 5)) {
+                            allDayBatches.push({ dk, bSlug, chunk: curChunk });
+                            curChunk = [];
+                            curBytes = 40;
+                        }
+                        curChunk.push(item);
+                        curBytes += itemBytes;
                     }
+                    if (curChunk.length) allDayBatches.push({ dk, bSlug, chunk: curChunk });
                 }
                 for (let b = 0; b < allDayBatches.length; b++) {
                     const { dk, bSlug, chunk } = allDayBatches[b];
@@ -1879,18 +1893,19 @@
                     try {
                         const ev = JSON.parse(trimmed);
                         if (!ev || ev.event !== "message") continue;
-                        if (ev.message) {
-                            const payload = typeof ev.message === "string" ? JSON.parse(ev.message) : ev.message;
-                            ingestRelayPayload(payload, false);
-                        } else if (ev.attachment && ev.attachment.url) {
+                        let payload = null;
+                        if (ev.message && typeof ev.message === "string" && ev.message.trim().startsWith("{")) {
+                            try { payload = JSON.parse(ev.message); } catch(eJ) {}
+                        } else if (ev.message && typeof ev.message === "object") {
+                            payload = ev.message;
+                        }
+                        if (!payload && ev.attachment && ev.attachment.url) {
                             try {
-                                const attRes = await fetch(ev.attachment.url, { cache: "no-store" });
-                                if (attRes && attRes.ok) {
-                                    const attJson = await attRes.json();
-                                    ingestRelayPayload(attJson, false);
-                                }
+                                const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 4500);
+                                if (attRes && attRes.ok) payload = await attRes.json();
                             } catch(eAtt) {}
                         }
+                        if (payload) ingestRelayPayload(payload, false);
                     } catch(e) {}
                 }
             };
@@ -1954,11 +1969,14 @@
                         const ev = JSON.parse(tr);
                         if (!ev || ev.event !== "message") continue;
                         let pl = null;
-                        if (ev.message) {
-                            pl = typeof ev.message === "string" ? JSON.parse(ev.message) : ev.message;
-                        } else if (ev.attachment && ev.attachment.url) {
+                        if (ev.message && typeof ev.message === "string" && ev.message.trim().startsWith("{")) {
+                            try { pl = JSON.parse(ev.message); } catch(eJ) {}
+                        } else if (ev.message && typeof ev.message === "object") {
+                            pl = ev.message;
+                        }
+                        if (!pl && ev.attachment && ev.attachment.url) {
                             try {
-                                const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 3500);
+                                const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 4500);
                                 if (attRes && attRes.ok) pl = await attRes.json();
                             } catch(eAtt) {}
                         }
@@ -1993,12 +2011,17 @@
                 try {
                     const ev = JSON.parse(e.data);
                     let payload = null;
-                    if (ev && ev.attachment && ev.attachment.url && !ev.message) {
-                        const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 3500);
+                    if (ev && ev.message && typeof ev.message === "string" && ev.message.trim().startsWith("{")) {
+                        try { payload = JSON.parse(ev.message); } catch(eJ) {}
+                    } else if (ev && ev.message && typeof ev.message === "object") {
+                        payload = ev.message;
+                    }
+                    if (!payload && ev && ev.attachment && ev.attachment.url) {
+                        const attRes = await fetchWithTimeout(ev.attachment.url, { cache: "no-store" }, 4500);
                         if (attRes && attRes.ok) payload = await attRes.json();
-                    } else {
-                        const msgStr = (ev && ev.message) ? ev.message : e.data;
-                        payload = typeof msgStr === "string" ? JSON.parse(msgStr) : msgStr;
+                    }
+                    if (!payload && !ev?.message && !ev?.attachment && typeof e.data === "string" && e.data.trim().startsWith("{")) {
+                        try { payload = JSON.parse(e.data); } catch(eD) {}
                     }
                     if (!payload) return;
                     if (payload.t === "req_sync") {
@@ -2039,23 +2062,32 @@
             _branchAutoPollTimer = setInterval(async () => {
                 try {
                     if (!S.user) return;
-                    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
                     if (Date.now() < _relayCooldownUntil) return;
                     const curToday = toDateKey();
                     if (_activeStreamDate !== curToday) {
                         startLiveStream();
                         return;
                     }
+                    // Reconectar automáticamente el stream SSE si se cerró por un corte momentáneo de Wi-Fi
+                    if (!_dayEventSources.length) {
+                        try {
+                            const esRe = new EventSource(`${RELAY_MIRRORS[0]}/${combinedSseTopic}/sse`);
+                            esRe.onmessage = handleUnifiedEvent;
+                            attachSafeSseError(esRe);
+                            _dayEventSources.push(esRe);
+                        } catch(eRe) {}
+                    }
+                    if (!S.isSU) {
+                        await syncLocalDayRecords(false);
+                    }
+                    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
                     _branchPollTickCount++;
                     const curSlug = !S.isSU ? getBranchSlug(resolveCanonicalBranch(S.user?.email) || S.branchName) : null;
                     const pollCombined = (curSlug && curSlug !== "gen")
                         ? `${TOPIC_PREFIX}${curSlug}_${curToday},${LIVE_MESH_TOPIC}`
                         : `${TOPIC_PREFIX}${curToday},${ALL_BRANCH_SLUGS.map(s => `${TOPIC_PREFIX}${s}_${curToday}`).join(",")},${LIVE_MESH_TOPIC}`;
 
-                    if (!S.isSU) {
-                        await syncLocalDayRecords(false);
-                    }
-                    const sinceWindow = (_branchPollTickCount % 5 === 1) ? "all" : "3m";
+                    const sinceWindow = (_branchPollTickCount % 4 === 1) ? "all" : "5m";
                     await pollTopicLines(RELAY_MIRRORS[0], pollCombined, sinceWindow, async (pl, ev) => {
                         if (pl.t === "req_sync") {
                             if (pl.dv && pl.dv === DEVICE_ID) return;
@@ -3584,14 +3616,12 @@
         { product_id: "p_helado_vaso3", product_code: "HV3", product_name: "Helado de tres bolitas", category: "helados", price: 45, branch_name: "General", initial_stock: 80 },
         { product_id: "p_helado_vaso4", product_code: "HV4", product_name: "Helado de cuatro bolitas", category: "helados", price: 50, branch_name: "General", initial_stock: 80 },
         { product_id: "prod_calz_medio_litro", product_code: "MLN", product_name: "Medio Litro de Nieve", category: "helados", price: 65, branch_name: "General", initial_stock: 50 },
-        { product_id: "prod_calz_nieve_vaso_12", product_code: "NV12", product_name: "Nieve Vaso #12", category: "helados", price: 40, branch_name: "General", initial_stock: 60 },
         { product_id: "prod_calz_extra_nuez", product_code: "ENUEZ", product_name: "Extra Nuez", category: "helados", price: 10, branch_name: "General", initial_stock: 100 },
         { product_id: "p_helado_maquina", product_code: "HM", product_name: "Helado Máquina", category: "helados", price: 15, branch_name: "General", initial_stock: 80 },
         { product_id: "p_helado_maq_sencillo", product_code: "HMS", product_name: "Helado Máquina Sencillo", category: "helados", price: 18, branch_name: "General", initial_stock: 80 },
 
         // ── PALETAS ──
         { product_id: "prod_1789344787923_spve", product_code: "EG", product_name: "Esquimal Grande", category: "paletas", price: 30, branch_name: "General", initial_stock: 100 },
-        { product_id: "prod_calz_paleta_leche", product_code: "PL", product_name: "Paleta de Leche", category: "paletas", price: 30, branch_name: "General", initial_stock: 100 },
         { product_id: "prod_calz_paleta_agua", product_code: "PA", product_name: "Paleta de Agua", category: "paletas", price: 25, branch_name: "General", initial_stock: 100 },
         { product_id: "prod_calz_paleta_mini", product_code: "PMINI", product_name: "Paleta mini", category: "paletas", price: 5, branch_name: "General", initial_stock: 100 },
         { product_id: "p_paleta_crema_gde", product_code: "PCG", product_name: "Paleta Crema Grande", category: "paletas", price: 30, branch_name: "General", initial_stock: 100 },
@@ -3681,7 +3711,6 @@
         { product_id: "p_helado_vaso1", product_code: "HV1", product_name: "Vaso 1 bolita", category: "helados", price: 20, branch_name: "General", branch_id: "all", initial_stock: 80, allowed_in_calzada: true },
         { product_id: "p_helado_vaso4", product_code: "HV4", product_name: "Helado Vaso 4", category: "helados", price: 50, branch_name: "General", branch_id: "all", initial_stock: 80, allowed_in_calzada: true },
         { product_id: "prod_calz_medio_litro", product_code: "MLN", product_name: "Medio Litro de Nieve", category: "helados", price: 65, branch_name: "General", branch_id: "all", initial_stock: 50, allowed_in_calzada: true },
-        { product_id: "prod_calz_nieve_vaso_12", product_code: "NV12", product_name: "Nieve Vaso #12", category: "helados", price: 40, branch_name: "General", branch_id: "all", initial_stock: 60, allowed_in_calzada: true },
         { product_id: "prod_calz_extra_nuez", product_code: "ENUEZ", product_name: "Extra Nuez", category: "helados", price: 10, branch_name: "General", branch_id: "all", initial_stock: 100, allowed_in_calzada: true },
         { product_id: "p_mordisco", product_code: "Mordi", product_name: "Mordisco", category: "congelados", price: 25, branch_name: "General", branch_id: "all", initial_stock: 50, allowed_in_calzada: true },
         { product_id: "prod_calz_tostiloco_morado", product_code: "TLM", product_name: "Tostiloco morados", category: "preparados", price: 55, branch_name: "General", branch_id: "all", initial_stock: 60, allowed_in_calzada: true },
@@ -3693,7 +3722,6 @@
         { product_id: "prod_calz_doritos_queso", product_code: "DQ", product_name: "Doritos Queso", category: "preparados", price: 22, branch_name: "General", branch_id: "all", initial_stock: 60, allowed_in_calzada: true },
         { product_id: "prod_calz_sabrita_sola", product_code: "SS", product_name: "Sabrita Sola", category: "preparados", price: 22, branch_name: "General", branch_id: "all", initial_stock: 60, allowed_in_calzada: true },
         { product_id: "prod_calz_barcel_loco", product_code: "BL", product_name: "Barcel Loco", category: "preparados", price: 55, branch_name: "General", branch_id: "all", initial_stock: 60, allowed_in_calzada: true },
-        { product_id: "prod_calz_paleta_leche", product_code: "PL", product_name: "Paleta de Leche", category: "paletas", price: 30, branch_name: "General", branch_id: "all", initial_stock: 100, allowed_in_calzada: true },
         { product_id: "prod_calz_paleta_agua", product_code: "PA", product_name: "Paleta de Agua", category: "paletas", price: 25, branch_name: "General", branch_id: "all", initial_stock: 100, allowed_in_calzada: true },
         { product_id: "prod_calz_paleta_mini", product_code: "PMINI", product_name: "Paleta mini", category: "paletas", price: 5, branch_name: "General", branch_id: "all", initial_stock: 100, allowed_in_calzada: true }
     ];
@@ -3849,7 +3877,9 @@
             ...(bKey === "rescate" ? [
                 ...gr("explicit_deleted_ids_v69_branch-2", []),
                 ...gr("explicit_deleted_ids_branch-2", [])
-            ] : [])
+            ] : []),
+            "prod_calz_nieve_vaso_12", "p_nieve_vaso12",
+            "prod_calz_paleta_leche", "p_paleta_leche"
         ].map(String));
 
         const explicitDelNamesSet = new Set([
@@ -3859,7 +3889,8 @@
                 ...gr("explicit_deleted_names_v69_branch-5", []),
                 ...gr("explicit_deleted_names_branch-5", []),
                 ...gr("explicit_deleted_names_v69_tagarete 2", [])
-            ] : [])
+            ] : []),
+            "nieve vaso #12", "nieve vaso 12", "paleta de leche"
         ].map(s => String(s).trim().toLowerCase()));
 
         // Desbloquear productos canónicos oficiales para todas las sucursales inmediatamente
@@ -5571,6 +5602,15 @@
         for (const [pid, prod] of Array.from(combinedMap.entries())) {
             const pNameNorm = String(prod.product_name || "").trim().toLowerCase();
             const isCustom = prod.is_custom || pid.startsWith("prod_") || pid.startsWith("sup_");
+            const isPermanentlyRemoved = (
+                pid === "prod_calz_nieve_vaso_12" || pid === "p_nieve_vaso12" ||
+                pid === "prod_calz_paleta_leche" || pid === "p_paleta_leche" ||
+                pNameNorm === "nieve vaso #12" || pNameNorm === "nieve vaso 12" || pNameNorm === "paleta de leche"
+            );
+            if (isPermanentlyRemoved) {
+                combinedMap.delete(pid);
+                continue;
+            }
             // Productos base protegidos de Calzada y Tagarete 2 nunca se eliminan por coincidencia de nombre
             const isBaseProtected = CALZADA_BASE_PRODUCTS.some(cp => cp.product_id === pid) ||
                                    TAGARETE_2_BASE_PRODUCTS.some(tp => tp.product_id === pid);
@@ -6690,9 +6730,6 @@
                 <div>
                     <div style="display:flex;align-items:center;gap:8px">
                         <strong style="font-size:14px;color:var(--wine-900);font-weight:900">📍 ${esc(S.branchName)}</strong>
-                        <span style="font-size:10px;font-weight:900;background:#dcfce7;color:#15803d;padding:2px 8px;border-radius:10px;border:1px solid #86efac;display:inline-flex;align-items:center;gap:4px">
-                            <span style="width:6px;height:6px;background:#15803d;border-radius:50%;display:inline-block"></span> PUNTO DE VENTA ACTIVO
-                        </span>
                     </div>
                     <small style="color:var(--text-muted);font-size:11px;display:block;margin-top:2px">
                         Turno actual: <strong style="color:var(--wine-800)">${esc(S.shift)}</strong>
@@ -7345,8 +7382,39 @@
         } catch(e) {}
     }
 
+    function isRawBtEnabled() {
+        try {
+            const cfg = getPrinterConfig();
+            return cfg && cfg.connectionType === "rawbt";
+        } catch(e) { return false; }
+    }
+
+    function sendToRawBT(uint8Data) {
+        try {
+            let binary = "";
+            for (let i = 0; i < uint8Data.length; i++) {
+                binary += String.fromCharCode(uint8Data[i]);
+            }
+            const b64 = btoa(binary);
+            const rawUrl = "rawbt:base64," + b64;
+            const a = document.createElement("a");
+            a.href = rawUrl;
+            a.style.display = "none";
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { try { a.remove(); } catch(e) {} }, 300);
+            return true;
+        } catch(e) {
+            console.warn("RawBT print error:", e);
+            return false;
+        }
+    }
+
     function getPrinterConnectionStatus() {
         const cfg = getPrinterConfig();
+        if (isRawBtEnabled()) {
+            return { type: "rawbt", name: "RawBT Automático (Via / Android USB o BT)", label: "🔌 Modo Automático RawBT Activo (Via / Android Cable USB o Bluetooth - Sin Ventanas)" };
+        }
         if (directBtChar && directBtServer && directBtServer.connected) {
             return { type: "bt", name: directBtDevice?.name || "Mini Impresora Bluetooth", label: "🔵 Conectado por Bluetooth a " + (directBtDevice?.name || "Mini Impresora Gia / Cays") + " (Impresión Directa sin Ventanas)" };
         }
@@ -7578,6 +7646,9 @@
                 await directSerialPort.close();
                 directSerialPort = null;
             }
+            if (isRawBtEnabled()) {
+                savePrinterConfig({ ...getPrinterConfig(), connectionType: "browser" });
+            }
             toast("Impresora desconectada", "info");
         } catch(e) {
             directBtServer = null;
@@ -7683,6 +7754,10 @@
 
     // Escritura de bytes directa al hardware sin pasar por el diálogo del navegador
     async function writeEscPosBytes(uint8Data) {
+        // 0. Modo RawBT Automático (ideal para navegador Via / Android con impresora térmica por Cable USB OTG o Bluetooth)
+        if (isRawBtEnabled()) {
+            return sendToRawBT(uint8Data);
+        }
         // A. Bluetooth Directo (Android Gia / Caysn)
         if (directBtChar && directBtServer && directBtServer.connected) {
             try {
@@ -7755,8 +7830,8 @@
     function printShiftOpeningReceipt(shiftObj) {
         if (!shiftObj) return;
 
-        // Si Bluetooth o USB está conectado, enviar directo sin ventanas
-        if ((directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
+        // Si RawBT, Bluetooth o USB está conectado, enviar directo sin ventanas
+        if (isRawBtEnabled() || (directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
             const raw = buildEscPosShiftTicket(shiftObj);
             writeEscPosBytes(raw).then(ok => {
                 if (ok) toast("✓ Comprobante de apertura impreso en mini impresora", "success", 3000);
@@ -7804,12 +7879,12 @@
             }
         } catch(e) {}
 
-        // 1. Envío binario por hardware directo si Bluetooth o USB está conectado (CERO VENTANAS)
-        if ((directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
+        // 1. Envío binario por hardware directo (RawBT Via/Android USB, Bluetooth o USB directo - CERO VENTANAS)
+        if (isRawBtEnabled() || (directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
             const raw = buildEscPosTicket(sale);
             const ok = await writeEscPosBytes(raw);
             if (ok) {
-                toast("✓ Ticket impreso directamente en mini impresora", "success", 3000);
+                toast("✓ Ticket impreso directamente en impresora térmica", "success", 3000);
                 return;
             }
         }
@@ -7867,12 +7942,12 @@
         if (!cutData) return;
         localStorage.setItem("lf_last_printed_cut", JSON.stringify(cutData));
 
-        // 1. Si Bluetooth o USB está conectado (Android / Mini impresora), enviar directo sin ventanas
-        if ((directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
+        // 1. Si RawBT, Bluetooth o USB está conectado (Android / Mini impresora), enviar directo sin ventanas
+        if (isRawBtEnabled() || (directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
             const raw = buildEscPosCutTicket(cutData);
             const ok = await writeEscPosBytes(raw);
             if (ok) {
-                toast("✓ Corte de caja impreso en mini impresora", "success", 3000);
+                toast("✓ Corte de caja impreso en impresora térmica", "success", 3000);
                 return;
             }
         }
@@ -7963,12 +8038,12 @@
     }
 
     async function printTestReceipt() {
-        // Si Bluetooth o USB está conectado, enviar directo sin ventanas
-        if ((directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
+        // Si RawBT, Bluetooth o USB está conectado, enviar directo sin ventanas
+        if (isRawBtEnabled() || (directBtChar && directBtServer && directBtServer.connected) || (directUsbDevice && directUsbDevice.opened) || (directSerialPort && directSerialPort.writable)) {
             const raw = buildEscPosTestTicket();
             const ok = await writeEscPosBytes(raw);
             if (ok) {
-                toast("✓ ¡Ticket de prueba impreso físicamente por Bluetooth/USB directo!", "success", 4000);
+                toast("✓ ¡Ticket de prueba enviado a la impresora térmica!", "success", 4000);
                 return;
             }
         }
@@ -8007,8 +8082,9 @@
     function openPrinterSetupModal() {
         const curCfg = getPrinterConfig();
         const conn = getPrinterConnectionStatus();
+        const isRawBt = isRawBtEnabled();
         const isBtConnected = !!(directBtChar && directBtServer && directBtServer.connected);
-        const isConnectedDirect = isBtConnected || !!(directUsbDevice && directUsbDevice.opened) || !!(directSerialPort && directSerialPort.writable);
+        const isConnectedDirect = isRawBt || isBtConnected || !!(directUsbDevice && directUsbDevice.opened) || !!(directSerialPort && directSerialPort.writable);
         
         const overlay = document.createElement("div");
         overlay.id = "printer-modal-overlay";
@@ -8020,7 +8096,7 @@
                         <span style="font-size:28px">🖨️</span>
                         <div>
                             <h3 style="margin:0;color:var(--wine-950);font-size:18px;font-weight:900">Impresoras Térmicas</h3>
-                            <small style="color:var(--text-muted);font-weight:700">Gia & Caysn (Rescate / Android) | Ofichido (Tagarete / Windows)</small>
+                            <small style="color:var(--text-muted);font-weight:700">Via / Android USB (RawBT) | Gia & Caysn | Windows</small>
                         </div>
                     </div>
                     <button id="p-close-btn" type="button" style="background:none;border:none;font-size:22px;cursor:pointer;color:var(--wine-900);font-weight:900">✕</button>
@@ -8033,6 +8109,29 @@
                         <strong style="font-size:12px;color:#78350f">${conn.label}</strong>
                     </div>
                     ${isConnectedDirect ? `<button type="button" id="btn-disconnect-printer" style="background:#fee2e2;color:#991b1b;border:1px solid #f87171;padding:4px 8px;border-radius:6px;font-size:11px;font-weight:800;cursor:pointer">Desconectar</button>` : ''}
+                </div>
+
+                <!-- SECCIÓN NAVEGADOR VIA / ANDROID POR CABLE USB (RawBT AUTOMÁTICO SIN VENTANAS) -->
+                <div style="background:#faf5ff;border:2.5px solid #7c3aed;border-radius:16px;padding:15px;margin-bottom:14px;box-shadow:0 4px 12px rgba(124,58,237,0.14)">
+                    <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+                        <span style="font-size:22px">🔌</span>
+                        <strong style="color:#5b21b6;font-size:14px">NAVEGADOR VIA / ANDROID — CABLE USB AUTOMÁTICO (RawBT)</strong>
+                    </div>
+                    <p style="margin:0 0 8px 0;font-size:11.5px;color:#4c1d95;line-height:1.4">
+                        El navegador <strong>Via</strong> bloquea el cable USB directo; con la app gratuita <strong>RawBT</strong> (Play Store) configurada en <strong>USB</strong>, cada cobro imprime el ticket <strong>automáticamente sin ventanas</strong>.
+                    </p>
+                    <div style="display:flex;flex-direction:column;gap:8px">
+                        <button type="button" id="btn-toggle-rawbt"
+                            style="width:100%;padding:12px;background:${isRawBt ? 'linear-gradient(135deg,#16a34a,#15803d)' : 'linear-gradient(135deg,#7c3aed,#5b21b6)'};color:#fff;border:none;border-radius:10px;font-weight:900;font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px">
+                            <span>${isRawBt ? '✅' : '🔌'}</span>
+                            <span>${isRawBt ? 'Modo Automático RawBT ACTIVO (Clic para desactivar)' : 'Activar Impresión Automática Cable USB / Via (RawBT)'}</span>
+                        </button>
+                        ${isRawBt ? `
+                        <button type="button" id="btn-test-rawbt"
+                            style="width:100%;padding:10px;background:#fff;color:#5b21b6;border:1.5px solid #7c3aed;border-radius:10px;font-weight:900;font-size:12.5px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px">
+                            <span>🖨️</span><span>Imprimir Ticket de Prueba Automático (RawBT)</span>
+                        </button>` : ''}
+                    </div>
                 </div>
 
                 <!-- SECCIÓN ANDROID / EL RESCATE (BLUETOOTH DIRECTO SIN VENTANAS) -->
@@ -8100,6 +8199,30 @@
 
         overlay.querySelector("#p-close-btn").onclick = () => overlay.remove();
         overlay.querySelector("#p-close-btn2").onclick = () => overlay.remove();
+
+        // Activar / desactivar Modo Automático RawBT para Navegador Via / Android por Cable USB
+        const btnRawBt = overlay.querySelector("#btn-toggle-rawbt");
+        if (btnRawBt) {
+            btnRawBt.onclick = () => {
+                const cur = getPrinterConfig();
+                if (cur.connectionType === "rawbt") {
+                    savePrinterConfig({ ...cur, connectionType: "browser" });
+                    toast("Modo automático RawBT desactivado.", "info", 3000);
+                } else {
+                    savePrinterConfig({ ...cur, connectionType: "rawbt", autoPrint: true });
+                    toast("✅ Modo automático RawBT activado. Cada cobro imprimirá por cable USB en Via sin ventanas.", "success", 4500);
+                }
+                overlay.remove();
+                openPrinterSetupModal();
+            };
+        }
+
+        const btnTestRawBt = overlay.querySelector("#btn-test-rawbt");
+        if (btnTestRawBt) {
+            btnTestRawBt.onclick = async () => {
+                await printTestReceipt();
+            };
+        }
 
         // Conectar Bluetooth Principal (Gia / Caysn)
         overlay.querySelector("#btn-pair-bt-main").onclick = async () => {
@@ -8172,6 +8295,32 @@
                     await port.open({ baudRate: Number(cfg.baudRate || 9600) });
                     directSerialPort = port;
                     console.log("✓ Impresora Serial reconectada automáticamente");
+                }
+            } catch(e) {}
+        }
+        if (navigator.usb && typeof navigator.usb.getDevices === "function") {
+            try {
+                const devs = await navigator.usb.getDevices();
+                if (devs && devs.length > 0 && !directUsbDevice) {
+                    const dev = devs[0];
+                    await dev.open();
+                    if (dev.configuration === null) await dev.selectConfiguration(1);
+                    for (let i = 0; i < (dev.configuration?.interfaces?.length || 1); i++) {
+                        try { await dev.claimInterface(i); } catch(e) {}
+                    }
+                    let epNum = 1;
+                    if (dev.configuration && dev.configuration.interfaces) {
+                        for (const iface of dev.configuration.interfaces) {
+                            for (const alt of iface.alternates) {
+                                for (const ep of alt.endpoints) {
+                                    if (ep.direction === "out") { epNum = ep.endpointNumber; break; }
+                                }
+                            }
+                        }
+                    }
+                    directUsbDevice = dev;
+                    directUsbEndpoint = epNum;
+                    console.log("✓ Impresora USB reconectada automáticamente");
                 }
             } catch(e) {}
         }
@@ -22162,7 +22311,7 @@
                             🧹 Limpiar Caché de Superusuario
                         </button>
                         <button type="button" onclick="window.retrySupabaseConnection()" style="padding:6px 12px;background:#fef3c7;color:#92400e;border:1.5px solid #f59e0b;border-radius:8px;font-weight:800;font-size:11px;cursor:pointer">
-                            🔄 Reintentar Nube
+                            🔄 Actualizar Todas las Sucursales
                         </button>
                     </div>
                 </div>
@@ -24148,12 +24297,25 @@
             // Mostrar la vista de inmediato para arranque instantáneo y correr la sincronización en segundo plano
             if (S.isSU && window.changeView) window.changeView("private-access");
             else if (window.changeView) window.changeView("pos");
-            setTimeout(() => {
-                syncPendingSalesToSupabase();
-                fetchCloudRecordsForDateRange(toDateKey(), toDateKey(), false).then(() => {
-                    if (S.view !== "pos") safeSilentRefresh(true);
-                }).catch(() => {});
-            }, 300);
+            setTimeout(async () => {
+                try {
+                    const todayKey = toDateKey();
+                    if (!S.isSU) {
+                        // Empujar automáticamente todas las ventas locales de hoy de esta sucursal (en lotes < 3.2KB) para que siempre lleguen a los Superusuarios
+                        await CloudBackupRelay.syncLocalDayRecords(true, todayKey);
+                        await syncPendingSalesToSupabase();
+                        await fetchCloudRecordsForDateRange(todayKey, todayKey, false);
+                    } else {
+                        // Superusuario: pedir sincronización en vivo a las 6 sucursales y extraer de la nube automáticamente al abrir
+                        await CloudBackupRelay.requestBranchSync(true, todayKey);
+                        await new Promise(r => setTimeout(r, 1800));
+                        await fetchCloudRecordsForDateRange(todayKey, todayKey, true);
+                        _cachedConsolidatedSales = null;
+                        _cachedConsolidatedCuts = null;
+                        safeSilentRefresh(true);
+                    }
+                } catch(e) {}
+            }, 400);
         } else {
             if (loginEl) loginEl.style.display = "flex";
             if (shellEl) shellEl.style.display = "none";
