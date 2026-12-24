@@ -1156,7 +1156,7 @@
     /* ── NUBE DE RESPALDO AUTOMÁTICA GRATUITA (PUENTE SECUNDARIO EN VIVO + HISTÓRICO POR DÍA SIN LÍMITE DE CUOTA SUPABASE) ── */
     const CloudBackupRelay = (() => {
         const RELAY_MIRRORS = [
-            "https://ntfy.sh"
+            "https://ntfy.envs.net"
         ];
         const RELAY_BASE = RELAY_MIRRORS[0];
         const TOPIC_PREFIX = "lf_pos_cloud_day_v99_";
@@ -1345,9 +1345,9 @@
 
         function markRelaySynced(ids) {
             if (!ids || !ids.length) return;
-            const set = new Set(gr("relay_synced_ids_v119", []));
+            const set = new Set(gr("relay_synced_ids_v120", []));
             ids.forEach(id => { if (id) set.add(String(id)); });
-            gw("relay_synced_ids_v119", Array.from(set).slice(-1500));
+            gw("relay_synced_ids_v120", Array.from(set).slice(-1500));
         }
 
         const DEVICE_ID = "dev_" + Date.now().toString(36) + "_" + Math.random().toString(36).substring(2, 7);
@@ -1762,7 +1762,7 @@
             try {
                 const todayKey = toDateKey();
                 const requestedKey = (targetDateReq && /^\d{4}-\d{2}-\d{2}$/.test(String(targetDateReq).slice(0, 10))) ? String(targetDateReq).slice(0, 10) : todayKey;
-                const relaySynced = new Set(gr("relay_synced_ids_v119", []));
+                const relaySynced = new Set(gr("relay_synced_ids_v120", []));
                 const allLocalSales = lr("pending_sync_sales", [])
                     .concat(lr("sales", []))
                     .concat(lr("cnop_sales", []))
