@@ -328,8 +328,76 @@
 
     <!-- SCRIPT DE NAVEGACIÓN Y CONMUTACIÓN -->
     <script>
-        window.changeView = function(viewName) {
-            var target = String(viewName || "pos").trim().toLowerCase();
+        var _protectedAccessCode = "210508J";
+        var _unlockedProtectedView = null;
+
+        function _promptProtectedViewPassword(target, onUnlock) {
+            var oldModal = document.getElementById("lf-protected-view-modal");
+            if (oldModal) oldModal.remove();
+
+            var label = (target === "inventory") ? "Inventario de Sucursal" : "Catálogo de Productos";
+            var icon = (target === "inventory") ? "📦" : "🍦";
+            var overlay = document.createElement("div");
+            overlay.id = "lf-protected-view-modal";
+            overlay.style.cssText = "position:fixed;inset:0;background:rgba(15,2,5,0.72);z-index:999999;display:flex;align-items:center;justify-content:center;padding:16px;";
+            overlay.innerHTML =
+                '<div style="background:#fffef9;border:2px solid #d4a017;border-radius:20px;padding:24px 22px;max-width:390px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,0.45);text-align:center;box-sizing:border-box;">' +
+                    '<div style="font-size:34px;margin-bottom:6px">🔒 ' + icon + '</div>' +
+                    '<h3 style="margin:0 0 6px;color:#520712;font-size:18px;font-weight:900">Acceso Protegido</h3>' +
+                    '<p style="margin:0 0 14px;font-size:12.5px;color:#64748b;font-weight:700;line-height:1.4">Ingresa la contraseña para entrar a <strong style="color:#7a0c1c">' + label + '</strong>.</p>' +
+                    '<div style="position:relative;margin-bottom:10px">' +
+                        '<input id="lf-pv-pass" type="password" autocomplete="off" placeholder="Contraseña de autorización"' +
+                        ' style="width:100%;padding:12px 42px 12px 14px;border:2px solid #cbd5e1;border-radius:12px;font-size:16px;font-weight:800;color:#0f172a;box-sizing:border-box;outline:none;text-align:center;letter-spacing:1.5px;">' +
+                        '<button id="lf-pv-eye" type="button" title="Mostrar u ocultar contraseña"' +
+                        ' style="position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;font-size:18px;cursor:pointer;padding:4px 6px;">👁️</button>' +
+                    '</div>' +
+                    '<div id="lf-pv-err" style="display:none;color:#dc2626;font-size:12px;font-weight:800;margin-bottom:10px">❌ Contraseña incorrecta. Intenta de nuevo.</div>' +
+                    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">' +
+                        '<button id="lf-pv-cancel" type="button" style="padding:11px;border-radius:10px;border:1.5px solid #cbd5e1;background:#fff;color:#475569;font-weight:800;font-size:13px;cursor:pointer">Cancelar</button>' +
+                        '<button id="lf-pv-ok" type="button" style="padding:11px;border-radius:10px;border:none;background:linear-gradient(135deg,#7a0c1c,#520712);color:#fff;font-weight:900;font-size:13px;cursor:pointer">🔓 Entrar</button>' +
+                    '</div>' +
+                '</div>';
+            document.body.appendChild(overlay);
+
+            var inp = overlay.querySelector("#lf-pv-pass");
+            var errEl = overlay.querySelector("#lf-pv-err");
+            var eyeBtn = overlay.querySelector("#lf-pv-eye");
+            var okBtn = overlay.querySelector("#lf-pv-ok");
+            var cancelBtn = overlay.querySelector("#lf-pv-cancel");
+
+            setTimeout(function() { try { inp.focus(); } catch(e) {} }, 50);
+
+            eyeBtn.onclick = function() {
+                inp.type = (inp.type === "password") ? "text" : "password";
+                inp.focus();
+            };
+
+            function tryUnlock() {
+                var val = String(inp.value || "").trim();
+                if (val === _protectedAccessCode) {
+                    overlay.remove();
+                    _unlockedProtectedView = target;
+                    onUnlock();
+                } else {
+                    errEl.style.display = "block";
+                    inp.style.borderColor = "#dc2626";
+                    inp.value = "";
+                    inp.focus();
+                }
+            }
+
+            okBtn.onclick = tryUnlock;
+            cancelBtn.onclick = function() { overlay.remove(); };
+            inp.addEventListener("keydown", function(ev) {
+                if (ev.key === "Enter") { ev.preventDefault(); tryUnlock(); }
+                else if (ev.key === "Escape") { overlay.remove(); }
+            });
+        }
+
+        function _applyViewChange(target) {
+            if (target !== "products" && target !== "inventory") {
+                _unlockedProtectedView = null;
+            }
             document.querySelectorAll(".app-view").forEach(function(v) {
                 v.classList.remove("active-view");
                 v.style.display = "none";
@@ -379,6 +447,17 @@
                 if (target === "sales-count" && window.LaFuentePOS.loadSalesCount) { window.LaFuentePOS.loadSalesCount(); }
                 if (target === "damage-reports" && window.LaFuentePOS.loadDamageReports) window.LaFuentePOS.loadDamageReports();
             }
+        }
+
+        window.changeView = function(viewName) {
+            var target = String(viewName || "pos").trim().toLowerCase();
+            if ((target === "products" || target === "inventory") && _unlockedProtectedView !== target) {
+                _promptProtectedViewPassword(target, function() {
+                    _applyViewChange(target);
+                });
+                return;
+            }
+            _applyViewChange(target);
         };
 
         document.addEventListener("DOMContentLoaded", function() {
