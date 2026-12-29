@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lafuente-pos-v132';
+const CACHE_NAME = 'lafuente-pos-v133';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -46,6 +46,6 @@ self.addEventListener('fetch', event => {
         caches.open(CACHE_NAME).then(cache => cache.put(event.request, responseClone));
       }
       return response;
-    }).catch(() => caches.match(event.request))
+    }).catch(() => caches.match(event.request, { ignoreSearch: true }))
   );
 });

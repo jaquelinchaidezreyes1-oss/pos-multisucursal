@@ -1364,6 +1364,150 @@
         const _appliedMirrorSaleIds = new Set(gr("mirror_applied_sale_ids_v101", []));
         const _appliedMirrorCancelIds = new Set(gr("mirror_applied_cancel_ids_v101", []));
         let _lastInvBroadcastMs = 0;
+        let _lastSnapshotPushMs = 0;
+        let _snapshotPushTimer = null;
+        let _lastSeenInvCatReqId = "";
+
+        function scheduleBranchSnapshotPush(delayMs = 8000) {
+            if (S.isSU || !S.user) return;
+            if (_snapshotPushTimer) clearTimeout(_snapshotPushTimer);
+            _snapshotPushTimer = setTimeout(() => {
+                _snapshotPushTimer = null;
+                publishBranchSnapshotForSU(false);
+            }, delayMs);
+        }
+
+        async function publishBranchSnapshotForSU(force = false) {
+            if (S.isSU || !S.user) return false;
+            const nowMs = Date.now();
+            if (!force && (nowMs - _lastSnapshotPushMs < 45000)) return false;
+            _lastSnapshotPushMs = nowMs;
+            try {
+                const cb = resolveCanonicalBranch(S.user?.email) || resolveCanonicalBranch(S.branchName) || S.branchName || "La Fuente Calzada";
+                const bk = getBranchKeyName(cb);
+                const bSlug = getBranchSlug(cb);
+                const dk = toDateKey();
+                const topic = `${TOPIC_PREFIX}${bSlug}_${dk}`;
+                const ts = Date.now();
+
+                // 1. Empaquetar catálogo exacto real de esta sucursal (productos visibles + insumos)
+                let visibleProds = [];
+                try {
+                    const prevCat = S.cat;
+                    const prevQ = S.q;
+                    S.cat = "all"; S.q = "";
+                    const saleList = (typeof filtered === "function") ? filtered() : [];
+                    S.cat = prevCat; S.q = prevQ;
+                    const mapP = new Map();
+                    (Array.isArray(saleList) ? saleList : []).forEach(p => {
+                        if (p && (p.product_id || p.id)) mapP.set(String(p.product_id || p.id), p);
+                    });
+                    (S.products || []).forEach(p => {
+                        if (!p || !(p.product_id || p.id)) return;
+                        if ((p.is_supply || p.category === "desechables") && isProductAllowedInBranch(p, cb)) {
+                            const pid = String(p.product_id || p.id);
+                            if (!mapP.has(pid)) mapP.set(pid, p);
+                        }
+                    });
+                    visibleProds = Array.from(mapP.values());
+                } catch(eCat) {
+                    visibleProds = (S.products || []).filter(p => p && isProductAllowedInBranch(p, cb));
+                }
+
+                // 2. Empaquetar existencias reales de esta sucursal (S.inv) en paquetes < 2800 bytes
+                const invSource = S.inv || {};
+                const invEntries = Object.entries(invSource).filter(([k, v]) => k && v !== undefined && v !== null && !isNaN(Number(v)));
+                const invChunks = [];
+                let curInvObj = {};
+                let curInvBytes = 120;
+                for (let i = 0; i < invEntries.length; i++) {
+                    const [k, v] = invEntries[i];
+                    const numV = Number(v);
+                    const est = k.length + String(numV).length + 6;
+                    if (Object.keys(curInvObj).length > 0 && curInvBytes + est > 2600) {
+                        invChunks.push(curInvObj);
+                        curInvObj = {};
+                        curInvBytes = 120;
+                    }
+                    curInvObj[k] = numV;
+                    curInvBytes += est;
+                }
+                if (Object.keys(curInvObj).length > 0) invChunks.push(curInvObj);
+
+                for (let idx = 0; idx < invChunks.length; idx++) {
+                    await postToTopic(topic, {
+                        t: "su_inv",
+                        b: cb,
+                        bk,
+                        ts,
+                        p: idx,
+                        n: invChunks.length,
+                        inv: invChunks[idx],
+                        dv: DEVICE_ID
+                    });
+                }
+
+                // 3. Empaquetar catálogo real (nombre, código, categoría, precio, stock) en paquetes < 2800 bytes
+                const compactItems = visibleProds.map(p => {
+                    const pid = String(p.product_id || p.id || "");
+                    return {
+                        id: pid,
+                        nm: String(p.product_name || p.name || "").slice(0, 48),
+                        cd: String(p.product_code || p.code || "").slice(0, 14),
+                        cat: String(p.category || "helados").slice(0, 20),
+                        pr: Number(p.price || 0),
+                        st: Number(invSource[pid] != null ? invSource[pid] : getStock(pid)),
+                        sup: (p.is_supply || p.category === "desechables") ? 1 : 0,
+                        upk: p.units_per_package ? Number(p.units_per_package) : 0,
+                        bn: p.branch_name && p.branch_name !== "General" ? String(p.branch_name).slice(0, 24) : ""
+                    };
+                });
+
+                const catChunks = [];
+                let curCat = [];
+                let curCatBytes = 120;
+                for (let i = 0; i < compactItems.length; i++) {
+                    const it = compactItems[i];
+                    const est = JSON.stringify(it).length + 2;
+                    if (curCat.length > 0 && curCatBytes + est > 2600) {
+                        catChunks.push(curCat);
+                        curCat = [];
+                        curCatBytes = 120;
+                    }
+                    curCat.push(it);
+                    curCatBytes += est;
+                }
+                if (curCat.length > 0) catChunks.push(curCat);
+
+                for (let idx = 0; idx < catChunks.length; idx++) {
+                    await postToTopic(topic, {
+                        t: "su_cat",
+                        b: cb,
+                        bk,
+                        ts,
+                        p: idx,
+                        n: catChunks.length,
+                        items: catChunks[idx],
+                        dv: DEVICE_ID
+                    });
+                }
+                return true;
+            } catch(e) {
+                return false;
+            }
+        }
+
+        async function requestInvCatSync() {
+            if (!S.isSU) return false;
+            const reqId = "invcat_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
+            return await postToTopic(LIVE_MESH_TOPIC, {
+                t: "req_inv_cat",
+                rid: reqId,
+                d: toDateKey(),
+                from: S.user?.email || "su",
+                dv: DEVICE_ID
+            });
+        }
 
         function saveAppliedMirrorSets() {
             try {
@@ -1739,6 +1883,60 @@
             } else if (obj.t === "inv" && obj.inv && typeof obj.inv === "object") {
                 // Inventarios protegidos: no sobreescribir existencias locales por sincronización remota
                 return false;
+            } else if (obj.t === "su_inv" && obj.bk && obj.inv && typeof obj.inv === "object") {
+                // SOLO Superusuarios reciben copia de lectura de inventarios de sucursales (jamás altera sucursales)
+                if (!S.isSU) return false;
+                const bk = String(obj.bk);
+                const key = "su_live_inv_" + bk;
+                const prev = gr(key, null);
+                const incomingTs = Number(obj.ts || Date.now());
+                const prevTs = Number(prev?.ts || 0);
+                if (incomingTs < prevTs) return false;
+                const mergedInv = (incomingTs === prevTs && prev && prev.inv)
+                    ? Object.assign({}, prev.inv, obj.inv)
+                    : Object.assign({}, obj.inv);
+                gw(key, { b: obj.b || bk, bk, ts: incomingTs, inv: mergedInv });
+                if (isLiveEvent && (S.view === "inventory" || S.view === "products")) {
+                    if (getBranchKeyName(S.branchName) === bk) {
+                        if (S.view === "inventory" && typeof loadInventory === "function") loadInventory();
+                        else if (S.view === "products" && typeof loadProductsAdmin === "function") loadProductsAdmin();
+                    }
+                }
+                return true;
+            } else if (obj.t === "su_cat" && obj.bk && Array.isArray(obj.items)) {
+                // SOLO Superusuarios reciben copia de lectura del catálogo real de cada sucursal (jamás altera sucursales)
+                if (!S.isSU) return false;
+                const bk = String(obj.bk);
+                const key = "su_live_cat_" + bk;
+                const prev = gr(key, null);
+                const incomingTs = Number(obj.ts || Date.now());
+                const prevTs = Number(prev?.ts || 0);
+                if (incomingTs < prevTs) return false;
+                const parts = (incomingTs === prevTs && prev && prev.parts) ? { ...prev.parts } : {};
+                const partIdx = Number(obj.p || 0);
+                parts[partIdx] = obj.items;
+                const totalParts = Number(obj.n || 1);
+                const assembled = [];
+                const seenIds = new Set();
+                for (let pi = 0; pi < Math.max(totalParts, Object.keys(parts).length); pi++) {
+                    const arr = parts[pi];
+                    if (Array.isArray(arr)) {
+                        arr.forEach(it => {
+                            if (it && it.id && !seenIds.has(String(it.id))) {
+                                seenIds.add(String(it.id));
+                                assembled.push(it);
+                            }
+                        });
+                    }
+                }
+                gw(key, { b: obj.b || bk, bk, ts: incomingTs, total: totalParts, parts, items: assembled });
+                if (isLiveEvent && (S.view === "inventory" || S.view === "products")) {
+                    if (getBranchKeyName(S.branchName) === bk) {
+                        if (S.view === "inventory" && typeof loadInventory === "function") loadInventory();
+                        else if (S.view === "products" && typeof loadProductsAdmin === "function") loadProductsAdmin();
+                    }
+                }
+                return true;
             } else if (obj.t === "dmg" && obj.rep) {
                 const rep = obj.rep;
                 const allReps = gr("all_damage_reports", []);
@@ -2052,9 +2250,19 @@
                         if (payload.dv && payload.dv === DEVICE_ID) return;
                         if (!S.isSU) {
                             syncLocalDayRecords(true, payload.d || null);
+                            publishBranchSnapshotForSU(false);
                             const myBranch = resolveCanonicalBranch(S.user?.email) || resolveCanonicalBranch(S.branchName) || S.branchName;
                             if ((!payload.b || payload.b === myBranch) && S.currentShift) {
                                 publishShift(S.currentShift);
+                            }
+                        }
+                    } else if (payload.t === "req_inv_cat") {
+                        if (payload.dv && payload.dv === DEVICE_ID) return;
+                        if (!S.isSU) {
+                            const rKey = String(payload.rid || "");
+                            if (!rKey || rKey !== _lastSeenInvCatReqId) {
+                                if (rKey) _lastSeenInvCatReqId = rKey;
+                                publishBranchSnapshotForSU(true);
                             }
                         }
                     } else {
@@ -2121,10 +2329,20 @@
                                 _lastSeenReqSyncId = rKey;
                                 if (!S.isSU) {
                                     await syncLocalDayRecords(true, pl.d || null);
+                                    publishBranchSnapshotForSU(false);
                                     const myBranch = resolveCanonicalBranch(S.user?.email) || resolveCanonicalBranch(S.branchName) || S.branchName;
                                     if ((!pl.b || pl.b === myBranch) && S.currentShift) {
                                         publishShift(S.currentShift);
                                     }
+                                }
+                            }
+                        } else if (pl.t === "req_inv_cat") {
+                            if (pl.dv && pl.dv === DEVICE_ID) return;
+                            const rKey = String(pl.rid || ev.id || "");
+                            if (rKey && rKey !== _lastSeenInvCatReqId) {
+                                _lastSeenInvCatReqId = rKey;
+                                if (!S.isSU) {
+                                    await publishBranchSnapshotForSU(true);
                                 }
                             }
                         } else {
@@ -2157,6 +2375,9 @@
             publishDeleteCut,
             publishShift,
             publishInventory,
+            publishBranchSnapshotForSU,
+            scheduleBranchSnapshotPush,
+            requestInvCatSync,
             publishDamage,
             publishNotice,
             requestBranchSync,
@@ -3155,7 +3376,10 @@
         }
 
         if (silentRemote) return;
-        // Nota: no difundimos ni sobreescribimos inventarios remotamente para proteger existencias y acelerar cada cobro.
+        // Enviar copia unidireccional de lectura (Sucursal -> Superusuario) sin alterar nunca otras sucursales
+        if (!S.isSU && typeof CloudBackupRelay !== "undefined" && CloudBackupRelay.scheduleBranchSnapshotPush) {
+            CloudBackupRelay.scheduleBranchSnapshotPush(12000);
+        }
     }
 
     function initInv() { 
@@ -8936,6 +9160,37 @@
         }
 
         const activeBranchName = S.branches.find(b => String(b.id) === String(activeAdminFilter))?.name || S.branchName;
+        const activeAdminBk = getBranchKeyName(activeBranchName);
+        let suCatLiveBadge = "";
+        let suLiveInvMapAdmin = null;
+        if (S.isSU && activeAdminFilter !== "all") {
+            const suLiveInvAdmin = gr("su_live_inv_" + activeAdminBk, null);
+            if (suLiveInvAdmin && suLiveInvAdmin.inv) suLiveInvMapAdmin = suLiveInvAdmin.inv;
+            const suLiveCatAdmin = gr("su_live_cat_" + activeAdminBk, null);
+            if (suLiveCatAdmin && Array.isArray(suLiveCatAdmin.items) && suLiveCatAdmin.items.length) {
+                displayedProducts = suLiveCatAdmin.items.map(it => ({
+                    product_id: it.id,
+                    product_name: it.nm,
+                    product_code: it.cd || "",
+                    category: it.cat || "helados",
+                    price: Number(it.pr || 0),
+                    is_supply: !!it.sup,
+                    units_per_package: Number(it.upk || (it.sup ? 50 : 1)),
+                    branch_name: it.bn || activeBranchName,
+                    _live_stock: it.st
+                }));
+                suCatLiveBadge = `<div style="font-size:11.5px;color:#86efac;font-weight:800;margin-top:3px">📡 Catálogo real sincronizado de ${esc(activeBranchName)} • Última actualización: ${fdt(new Date(suLiveCatAdmin.ts || Date.now()).toISOString())}</div>`;
+            } else {
+                suCatLiveBadge = `<div style="font-size:11.5px;color:#fde68a;font-weight:700;margin-top:3px">⏳ Mostrando vista base local — presiona 🔄 Actualizar para traer el catálogo en vivo de ${esc(activeBranchName)}</div>`;
+            }
+        }
+        const getAdminCardStock = (p) => {
+            if (S.isSU && activeAdminFilter !== "all") {
+                if (suLiveInvMapAdmin && suLiveInvMapAdmin[p.product_id] != null) return Number(suLiveInvMapAdmin[p.product_id]);
+                if (p._live_stock != null) return Number(p._live_stock);
+            }
+            return getStock(p.product_id);
+        };
 
         c.innerHTML = `
         <!-- FORMULARIO: AGREGAR O EDITAR PRODUCTO / COMPUESTO -->
@@ -9058,7 +9313,10 @@
 
         <!-- LISTA GENERAL DE PRODUCTOS EN CATÁLOGO -->
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px">
-            <h3 style="color:#ffffff;margin:0;font-weight:900">Catálogo de Productos — ${esc(activeBranchName)} (${displayedProducts.length} productos)</h3>
+            <div>
+                <h3 style="color:#ffffff;margin:0;font-weight:900">Catálogo de Productos — ${esc(activeBranchName)} (${displayedProducts.length} productos)</h3>
+                ${suCatLiveBadge}
+            </div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 ${adminBranchSelectHtml}
                 <button type="button" class="btn-open-printer-modal" style="padding:8px 14px;background:linear-gradient(135deg,#991024,#520712);color:#fff;border:1.5px solid var(--gold-400);border-radius:10px;cursor:pointer;font-weight:800;font-size:12px;display:flex;align-items:center;gap:6px;box-shadow:0 2px 8px rgba(0,0,0,0.15)"><span>🖨️</span><span>Impresora</span></button>
@@ -9088,7 +9346,7 @@
 
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px">
             ${displayedProducts.map(p => {
-                const stock = getStock(p.product_id);
+                const stock = getAdminCardStock(p);
                 const isGeneral = !p.branch_name || p.branch_name === "General" || p.branch_id === "all";
                 const bTag = isGeneral ? "🏢 Catálogo General" : ("📍 Solo " + p.branch_name);
                 const isComp = p.is_composite && Array.isArray(p.components) && p.components.length > 0;
@@ -9414,6 +9672,17 @@
         });
 
         document.getElementById("btn-reload-admin-prods")?.addEventListener("click", async () => {
+            if (S.isSU) {
+                toast("🔄 Solicitando catálogo e inventarios reales de las 6 sucursales...", "info", 2600);
+                CloudBackupRelay.clearCooldown();
+                CloudBackupRelay.startLiveStream();
+                await CloudBackupRelay.requestInvCatSync();
+                await new Promise(r => setTimeout(r, 2400));
+                await CloudBackupRelay.fetchDate(toDateKey());
+                await loadProductsAdmin();
+                toast("✅ Catálogos de sucursales actualizados.", "success", 3000);
+                return;
+            }
             await loadProducts();
             await loadProductsAdmin();
             await loadInventory();
@@ -10538,16 +10807,54 @@
                 return true;
             });
         }
+        // Si es Superusuario, mostrar el inventario y catálogo real sincronizado de la sucursal seleccionada (solo lectura desde la sucursal, jamás altera a las sucursales)
+        const curInvBk = getBranchKeyName(S.branchName);
+        let suInvLiveBadge = "";
+        let suLiveInvMap = null;
+        if (S.isSU) {
+            const suLiveInv = gr("su_live_inv_" + curInvBk, null);
+            const suLiveCat = gr("su_live_cat_" + curInvBk, null);
+            if (suLiveInv && suLiveInv.inv) {
+                suLiveInvMap = suLiveInv.inv;
+            }
+            if (suLiveCat && Array.isArray(suLiveCat.items) && suLiveCat.items.length) {
+                branchAllowedProducts = suLiveCat.items.map(it => ({
+                    product_id: it.id,
+                    product_name: it.nm,
+                    product_code: it.cd || "",
+                    category: it.cat || "helados",
+                    price: Number(it.pr || 0),
+                    is_supply: !!it.sup,
+                    units_per_package: Number(it.upk || (it.sup ? 50 : 1)),
+                    branch_name: it.bn || S.branchName,
+                    _live_stock: it.st
+                }));
+            }
+            const snapTs = Math.max(Number(suLiveInv?.ts || 0), Number(suLiveCat?.ts || 0));
+            if (snapTs > 0) {
+                suInvLiveBadge = `<div style="font-size:11.5px;color:#86efac;font-weight:800;margin-top:3px">📡 Inventario real sincronizado de ${esc(S.branchName)} • Última actualización: ${fdt(new Date(snapTs).toISOString())}</div>`;
+            } else {
+                suInvLiveBadge = `<div style="font-size:11.5px;color:#fde68a;font-weight:700;margin-top:3px">⏳ Aún sin sincronización reciente de ${esc(S.branchName)} — presiona 🔄 Actualizar Inventario</div>`;
+            }
+        }
+        const getInvCardStock = (p) => {
+            if (S.isSU) {
+                if (suLiveInvMap && suLiveInvMap[p.product_id] != null) return Number(suLiveInvMap[p.product_id]);
+                if (p._live_stock != null) return Number(p._live_stock);
+            }
+            return getStock(p.product_id);
+        };
+
         const saleProds = branchAllowedProducts.filter(p => !p.is_supply && p.category !== "desechables");
         const supplyProds = branchAllowedProducts.filter(p => p.is_supply || p.category === "desechables");
 
         // Resumen preciso por categorías para esta sucursal
-        const totalSaleUnits = saleProds.reduce((sum, p) => sum + getStock(p.product_id), 0);
-        const totalSupplyUnits = supplyProds.reduce((sum, p) => sum + getStock(p.product_id), 0);
-        const totalPaletas = branchAllowedProducts.filter(p => p.category === "paletas").reduce((sum, p) => sum + getStock(p.product_id), 0);
-        const totalHelados = branchAllowedProducts.filter(p => p.category === "helados").reduce((sum, p) => sum + getStock(p.product_id), 0);
-        const totalAguas = branchAllowedProducts.filter(p => p.category === "aguas").reduce((sum, p) => sum + getStock(p.product_id), 0);
-        const totalPreparados = branchAllowedProducts.filter(p => p.category === "preparados").reduce((sum, p) => sum + getStock(p.product_id), 0);
+        const totalSaleUnits = saleProds.reduce((sum, p) => sum + getInvCardStock(p), 0);
+        const totalSupplyUnits = supplyProds.reduce((sum, p) => sum + getInvCardStock(p), 0);
+        const totalPaletas = branchAllowedProducts.filter(p => p.category === "paletas").reduce((sum, p) => sum + getInvCardStock(p), 0);
+        const totalHelados = branchAllowedProducts.filter(p => p.category === "helados").reduce((sum, p) => sum + getInvCardStock(p), 0);
+        const totalAguas = branchAllowedProducts.filter(p => p.category === "aguas").reduce((sum, p) => sum + getInvCardStock(p), 0);
+        const totalPreparados = branchAllowedProducts.filter(p => p.category === "preparados").reduce((sum, p) => sum + getInvCardStock(p), 0);
 
         let displayedList = branchAllowedProducts;
         if (S.invTab === "sales") displayedList = saleProds;
@@ -10558,6 +10865,7 @@
             <div>
                 <strong style="font-size:17px;color:#ffffff;font-weight:900">Inventario Preciso — ${esc(S.branchName)}</strong>
                 <div style="font-size:12px;color:#fcebd2;margin-top:2px">Existencias reales y diferenciadas por sucursal • Límite 500 uds por producto</div>
+                ${suInvLiveBadge}
             </div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 ${branchSelectHtml}
@@ -10616,7 +10924,7 @@
 
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px">
         ${displayedList.map(p => {
-            const stock = getStock(p.product_id);
+            const stock = getInvCardStock(p);
             const isSupply = p.is_supply || p.category === "desechables";
             const isComp = p.is_composite && Array.isArray(p.components) && p.components.length > 0;
             const unitsPack = p.units_per_package || (isSupply ? 50 : 1);
@@ -10699,6 +11007,17 @@
         });
 
         document.getElementById("btn-ref-inv")?.addEventListener("click", async () => {
+            if (S.isSU) {
+                toast("🔄 Solicitando inventarios reales de las 6 sucursales...", "info", 2600);
+                CloudBackupRelay.clearCooldown();
+                CloudBackupRelay.startLiveStream();
+                await CloudBackupRelay.requestInvCatSync();
+                await new Promise(r => setTimeout(r, 2400));
+                await CloudBackupRelay.fetchDate(toDateKey());
+                await loadInventory();
+                toast("✅ Inventarios de sucursales actualizados.", "success", 3000);
+                return;
+            }
             await loadInventory();
             toast("Inventario actualizado.", "info");
         });
@@ -24436,8 +24755,9 @@
                 try {
                     const todayKey = toDateKey();
                     if (!S.isSU) {
-                        // Empujar automáticamente todas las ventas locales de hoy de esta sucursal (en lotes < 3.2KB) para que siempre lleguen a los Superusuarios
+                        // Empujar automáticamente todas las ventas locales de hoy de esta sucursal (en lotes < 3.2KB) y copia de inventario/catálogo para Superusuarios
                         await CloudBackupRelay.syncLocalDayRecords(true, todayKey);
+                        await CloudBackupRelay.publishBranchSnapshotForSU(true);
                         await syncPendingSalesToSupabase();
                         await fetchCloudRecordsForDateRange(todayKey, todayKey, false);
                     } else {
